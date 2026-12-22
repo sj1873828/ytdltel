@@ -59,6 +59,22 @@ class WdfCryptoV2Test {
     }
 
     @Test
+    fun alternativePlainSizePlacementOnlyWhenSizeMatches() {
+        // Robustez al leer como wdFotos: si plainSize en 32..39 no
+        // cuadra con el tamaño cifrado, se prueba en 36..43.
+        val raw = ByteArray(44)
+        "WDF2".toByteArray().copyInto(raw, 0)
+        // chunkSize 1048576 en 28..31
+        raw[29] = 0x10
+        // plainSize alternativo 5 en 36..43; en 32..39 queda 0.
+        raw[43] = 5
+        val cipherSize = WdfCrypto.wdf2CipherSize(5)
+        assertEquals(5L, WdfCrypto.parseWdf2Header(raw, cipherSize).plainSize)
+        // Sin tamaño conocido manda la colocación wdFotos (32..39).
+        assertEquals(0L, WdfCrypto.parseWdf2Header(raw).plainSize)
+    }
+
+    @Test
     fun exactChunkAndEmpty() {
         for (size in listOf(0, 1, WdfCrypto.WDF2_CHUNK_SIZE)) {
             val plain = Random(size).nextBytes(size)

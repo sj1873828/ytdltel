@@ -70,7 +70,13 @@ object WdfCrypto {
             plainChunkLength(index) + WDF2_TAG_SIZE
     }
 
-    fun parseWdf2Header(head: ByteArray): Wdf2Header {
+    // Colocación escrita siempre: plainSize u64BE en 32..39 y reserva
+    // a cero en 40..43, como wdFotos 0.7.0. Al leer, si el tamaño
+    // cifrado conocido no cuadra con esa colocación, se prueba por
+    // robustez plainSize en 36..43 (igual que wdFotos) y se acepta
+    // solo si entonces el tamaño total cuadra exacto. La cabecera
+    // cruda de 44 bytes, reserva incluida, sigue siendo la de la AAD.
+    fun parseWdf2Header(head: ByteArray, cipherSize: Long = -1): Wdf2Header {
         require(head.size >= WDF2_HEADER_SIZE && isWdf2(head)) {
             "formato WDF2 no reconocido"
         }
@@ -79,15 +85,25 @@ object WdfCrypto {
         require(chunkSize in 1..(16 * 1024 * 1024)) {
             "chunkSize WDF2 no válido: $chunkSize"
         }
-        val plainSize = u64be(raw, 32)
-        require(plainSize >= 0) { "plainSize WDF2 no válido" }
-        return Wdf2Header(
+        fun headerWith(plainSize: Long) = Wdf2Header(
             raw = raw,
             salt = raw.copyOfRange(4, 20),
             noncePrefix = raw.copyOfRange(20, 28),
             chunkSize = chunkSize.toInt(),
             plainSize = plainSize
         )
+        val plainSize = u64be(raw, 32)
+        require(plainSize >= 0) { "plainSize WDF2 no válido" }
+        val header = headerWith(plainSize)
+        if (cipherSize > 0 && header.cipherSize != cipherSize) {
+            val alternative = headerWith(u64be(raw, 36))
+            if (alternative.plainSize >= 0 &&
+                alternative.cipherSize == cipherSize
+            ) {
+                return alternative
+            }
+        }
+        return header
     }
 
     fun wdf2CipherSize(plainSize: Long): Long {
@@ -188,10 +204,13 @@ object WdfCrypto {
     }
 
     // Descifra un WDF2 completo en orden (descarga entera/compartir).
-    fun decryptStreamV2(input: InputStream, output: OutputStream, password: String) {
+    fun decryptStreamV2(
+        input: InputStream, output: OutputStream, password: String,
+        cipherSize: Long = -1
+    ) {
         val raw = ByteArray(WDF2_HEADER_SIZE)
         readFully(input, raw, raw.size)
-        val header = parseWdf2Header(raw)
+        val header = parseWdf2Header(raw, cipherSize)
         val decryptor = Wdf2Decryptor(header, password)
         for (index in 0 until header.chunkCount) {
             val cipherBytes = ByteArray(header.cipherChunkLength(index))

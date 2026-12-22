@@ -515,7 +515,7 @@ object TelegramService {
             downloaded.inputStream().use { input ->
                 outFile.outputStream().use { out ->
                     if (detectedFormat == "WDF2") {
-                        WdfCrypto.decryptStreamV2(input, out, password)
+                        WdfCrypto.decryptStreamV2(input, out, password, downloaded.length())
                     } else {
                         WdfCrypto.decryptStream(input, out, password)
                     }
@@ -786,7 +786,7 @@ object TelegramService {
                         )
                         when {
                             WdfCrypto.isWdf2(head) -> {
-                                val header = WdfCrypto.parseWdf2Header(head)
+                                val header = WdfCrypto.parseWdf2Header(head, original.fileSize)
                                 format = "WDF2"
                                 streaming = true
                                 encrypted = true

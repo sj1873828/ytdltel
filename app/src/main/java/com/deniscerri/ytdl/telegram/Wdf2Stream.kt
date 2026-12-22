@@ -43,7 +43,7 @@ class Wdf2StreamReader(
                     "se descarga completo como hasta ahora."
             )
         }
-        Wdf2HeaderHolder(WdfCrypto.parseWdf2Header(head), password)
+        Wdf2HeaderHolder(WdfCrypto.parseWdf2Header(head, cipherFileSize), password)
     }
 
     val plainSize: Long get() = header.header.plainSize
