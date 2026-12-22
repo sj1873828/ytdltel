@@ -258,3 +258,7 @@ el índice al final (moov) pide primero el bloque del final y luego
 vuelve al principio. Si algo falla, el reproductor ofrece descargar
 el archivo completo como hasta ahora.
 Autor: Ángel.
+
+### 1.9.2.3
+
+- La pestaña Telegram sustituye a Terminal en la navegación principal, a la derecha de Cola; Terminal sigue accesible desde Más.
