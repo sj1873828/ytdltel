@@ -75,6 +75,15 @@ object NavbarUtil {
                     }
                 )
             }
+            val terminal = navBarItems.firstOrNull { it.itemId == R.id.terminalActivity }
+            val telegram = navBarItems.firstOrNull { it.itemId == R.id.telegramFragment }
+            if (terminal != null && telegram != null && terminal.isVisible) {
+                telegram.isVisible = true
+                terminal.isVisible = false
+                val queueIndex = navBarItems.indexOfFirst { it.itemId == R.id.downloadQueueMainFragment }
+                navBarItems.remove(telegram)
+                navBarItems.add(if (queueIndex >= 0) queueIndex + 1 else navBarItems.size, telegram)
+            }
             return navBarItems
         }
         return getDefaultNavBarItems(context)
@@ -82,7 +91,7 @@ object NavbarUtil {
 
     private fun getNavBarPrefs(): List<String> {
         return settings
-            .getString("navigation_bar", "0,1,3,5,2,-4")!!
+            .getString("navigation_bar", "0,1,3,4,2,-5")!!
             .split(",")
     }
 
@@ -93,7 +102,8 @@ object NavbarUtil {
         p.menu.forEach {
             navBarItems.add(it)
         }
-        return navBarItems
+        val order = listOf(R.id.homeFragment, R.id.historyFragment, R.id.downloadQueueMainFragment, R.id.telegramFragment, R.id.moreFragment, R.id.terminalActivity)
+        return navBarItems.sortedBy { order.indexOf(it.itemId) }.toMutableList()
     }
 
     fun NavigationBarView.setLabelVisibility() {
