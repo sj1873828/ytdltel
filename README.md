@@ -212,7 +212,7 @@ height="80">](https://www.buymeacoffee.com/deniscerri)
 
 and to a lot of other people, such as contributors.
 
-## Telegram compatible con wdFotos (1.9.2.1)
+## Telegram compatible con wdFotos (1.9.2.2)
 
 Pestaña Telegram a la derecha de Cola con galería/tarjetas, filtro
 Todo/Imágenes/Vídeos/Audio, búsqueda por nombre original y etiquetas o
@@ -220,9 +220,41 @@ texto locales por archivo (nunca en el pie de Telegram). Desde
 Descargas, la hoja de cada archivo añade Play y «Subir a Telegram»
 entre Quitar y Volver a descargar. La subida es como en wdFotos:
 cuenta propia con TDLib (bot de respaldo), selector de destino,
-cifrado WDF1, nombres opacos `.bin` sin texto, preview primero e
-índice local con previews. En Más → Ajustes de Telegram están la
-cuenta, el destino, el bot, el cifrado y exportar/importar la copia
-`.wdfotos` totalmente compatible: al importar una copia de wdFotos
-solo se rellena lo de Telegram, sin tocar los ajustes de ytdltel.
+nombres opacos `.bin` sin texto, preview primero e índice local con
+previews. En Más → Ajustes de Telegram están la cuenta, el destino,
+el bot, el cifrado y exportar/importar la copia `.wdfotos` totalmente
+compatible: al importar una copia de wdFotos solo se rellena lo de
+Telegram, sin tocar los ajustes de ytdltel.
+
+### Streaming cifrado WDF2 (1.9.2.2)
+
+Las subidas nuevas de vídeo y audio a Telegram van cifradas en WDF2,
+el formato común con wdFotos pensado para streaming: cabecera de 44
+bytes (`WDF2` + sal + prefijo de nonce + tamaño de bloque 1048576 +
+tamaño en claro + 4 bytes de reserva a cero), clave PBKDF2-HMAC-SHA256 de 120.000 iteraciones y
+bloques independientes de 1 MB con AES-256-GCM (nonce y AAD por
+bloque, tag de 16 bytes). Imágenes y previews siguen en WDF1, la
+lectura de los WDF1 antiguos queda intacta (descarga completa) y la
+copia `.wdfotos` sigue siendo WDF1. El índice marca
+`format`/`streaming` en claves extra que wdFotos ignora al importar,
+y el formato también se detecta por la cabecera al abrir o al
+reconstruir el índice, así que las entradas que vengan de wdFotos se
+reconocen igual.
+
+En la pestaña Telegram, un vídeo o audio WDF2 se reproduce sin
+descargarlo entero: Media3 lee de un DataSource propio que pide a
+TDLib solo los rangos cifrados necesarios (`downloadFile` con
+offset/limit), descifra los bloques de 1 MB bajo demanda con una
+caché pequeña y permite buscar (seek). Descargar completo, compartir,
+borrar, etiquetas y búsqueda funcionan igual que antes también con
+WDF2 (pulsación larga sobre la tarjeta).
+
+Límites honestos: TDLib mantiene una sola ventana contigua de
+descarga por archivo, así que buscar lejos reapunta la ventana a ese
+punto y puede tardar un poco en rellenarse (la caché de bloques ya
+descifrados ayuda al volver); el streaming necesita la sesión de
+cuenta TDLib iniciada y la contraseña de cifrado, y un contenedor con
+el índice al final (moov) pide primero el bloque del final y luego
+vuelve al principio. Si algo falla, el reproductor ofrece descargar
+el archivo completo como hasta ahora.
 Autor: Ángel.

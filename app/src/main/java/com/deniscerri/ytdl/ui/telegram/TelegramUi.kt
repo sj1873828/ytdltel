@@ -18,6 +18,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -37,6 +38,14 @@ import com.deniscerri.ytdl.telegram.TelegramIndex
 import com.deniscerri.ytdl.telegram.TelegramService
 import com.deniscerri.ytdl.telegram.TelegramSettings
 import com.deniscerri.ytdl.telegram.TgUploadFile
+import com.deniscerri.ytdl.telegram.Wdf2DataSource
+import com.deniscerri.ytdl.telegram.Wdf2StreamReader
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.PlayerView
 import com.deniscerri.ytdl.telegram.WdFotosBackup
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
@@ -47,6 +56,9 @@ import java.io.File
 // búsqueda por nombre original y etiquetas locales, y ajustes completos
 // con exportar/importar la copia .wdfotos. Las etiquetas y el texto del
 // usuario viven solo en el índice local, nunca en el pie de Telegram.
+// El vídeo/audio cifrado WDF2 se reproduce en streaming con Media3 sin
+// descargar el archivo entero; el WDF1 antiguo se descarga completo
+// como hasta ahora, y descargar/compartir/borrar siguen igual.
 object TelegramActions {
 
     fun mimeFor(file: File, type: DownloadType?): String? {
@@ -95,6 +107,22 @@ object TelegramActions {
                 }
             }
         }.start()
+    }
+
+    fun shareDownloaded(activity: Activity, file: File, mime: String?) {
+        try {
+            val uri = FileProvider.getUriForFile(
+                activity, activity.packageName + ".fileprovider", file
+            )
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime ?: "*/*"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(intent, "Compartir"))
+        } catch (e: Exception) {
+            Toast.makeText(activity, "No se pudo compartir: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     fun openDownloaded(activity: Activity, file: File, mime: String?) {
@@ -216,17 +244,34 @@ class TelegramFragment : Fragment() {
         }
         recycler.adapter = EntryAdapter(shown, gridMode,
             onClick = { openEntry(it) },
-            onLongClick = { editTags(it) })
+            onLongClick = { entryOptions(it) })
     }
 
     private fun openEntry(entry: TelegramEntry) {
+        // Vídeo/audio cifrado: reproductor en streaming si es WDF2
+        // (detectado por el índice o por la cabecera); si resulta ser
+        // WDF1 antiguo, el reproductor descarga completo como antes.
+        if (entry.encrypted && (entry.isVideo || entry.isAudio)) {
+            val intent = Intent(requireContext(), TelegramPlayerActivity::class.java)
+            intent.putExtra(TelegramPlayerActivity.EXTRA_ENTRY_KEY, entry.key)
+            startActivity(intent)
+            return
+        }
+        downloadAndOpen(entry, share = false)
+    }
+
+    private fun downloadAndOpen(entry: TelegramEntry, share: Boolean) {
         val activity = requireActivity()
         Toast.makeText(activity, "Descargando de Telegram…", Toast.LENGTH_SHORT).show()
         Thread {
             try {
                 val file = TelegramService.downloadEntry(activity, entry) { _, _ -> }
                 activity.runOnUiThread {
-                    TelegramActions.openDownloaded(activity, file, entry.mimeType)
+                    if (share) {
+                        TelegramActions.shareDownloaded(activity, file, entry.mimeType)
+                    } else {
+                        TelegramActions.openDownloaded(activity, file, entry.mimeType)
+                    }
                     refresh()
                 }
             } catch (e: Exception) {
@@ -235,6 +280,63 @@ class TelegramFragment : Fragment() {
                 }
             }
         }.start()
+    }
+
+    // Pulsación larga: reproducir, descargar, compartir, etiquetas y
+    // borrar, sin quitar ninguna opción anterior.
+    private fun entryOptions(entry: TelegramEntry) {
+        val options = mutableListOf<String>()
+        if (entry.isVideo || entry.isAudio) options.add("Reproducir")
+        options.add("Descargar completo y abrir")
+        options.add("Compartir")
+        options.add("Etiquetas y texto")
+        options.add("Eliminar de Telegram")
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(entry.name)
+            .setItems(options.toTypedArray()) { _, which ->
+                when (options[which]) {
+                    "Reproducir" -> openEntry(entry)
+                    "Descargar completo y abrir" -> downloadAndOpen(entry, share = false)
+                    "Compartir" -> downloadAndOpen(entry, share = true)
+                    "Etiquetas y texto" -> editTags(entry)
+                    "Eliminar de Telegram" -> confirmDelete(entry)
+                }
+            }
+            .show()
+    }
+
+    private fun confirmDelete(entry: TelegramEntry) {
+        val activity = requireActivity()
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("Eliminar de Telegram")
+            .setMessage(
+                "Se borran el mensaje original y su preview en Telegram " +
+                    "y la entrada del índice local: ${entry.name}"
+            )
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Eliminar") { _, _ ->
+                Toast.makeText(activity, "Eliminando…", Toast.LENGTH_SHORT).show()
+                Thread {
+                    val confirmed = try {
+                        TelegramService.deleteEntry(activity, entry)
+                    } catch (e: Exception) {
+                        false
+                    }
+                    activity.runOnUiThread {
+                        Toast.makeText(
+                            activity,
+                            if (confirmed) {
+                                "Eliminado de Telegram"
+                            } else {
+                                "Entrada retirada; Telegram no confirmó el borrado"
+                            },
+                            Toast.LENGTH_LONG
+                        ).show()
+                        refresh()
+                    }
+                }.start()
+            }
+            .show()
     }
 
     private fun editTags(entry: TelegramEntry) {
@@ -320,8 +422,10 @@ class TelegramFragment : Fragment() {
                     }
                 )
             }
-            val extra = listOf(entry.tags, entry.userText)
-                .filter { it.isNotBlank() }.joinToString(" · ")
+            val extra = listOf(
+                if (entry.isStreamable) "streaming" else "",
+                entry.tags, entry.userText
+            ).filter { it.isNotBlank() }.joinToString(" · ")
             holder.label.text = if (extra.isEmpty()) entry.name else "${entry.name}\n$extra"
             holder.root.setOnClickListener { onClick(entry) }
             holder.root.setOnLongClickListener {
@@ -432,7 +536,7 @@ class TelegramSettingsActivity : AppCompatActivity() {
             toast("Bot guardado")
         }
 
-        header("Cifrado WDF1 (como wdFotos)")
+        header("Cifrado como wdFotos (WDF2 vídeo/audio, WDF1 resto)")
         encryptionPassword = field(
             "Contraseña de cifrado", TelegramSettings.encryptionPassword(this), password = true
         )
@@ -598,5 +702,145 @@ class TelegramSettingsActivity : AppCompatActivity() {
                 runOnUiThread { toast("Error al importar: ${e.message}") }
             }
         }.start()
+    }
+}
+
+// Reproductor Media3 para el vídeo/audio WDF2 de Telegram: reproduce
+// en streaming descifrando bloques de 1 MB bajo demanda, con seek,
+// sin descargar el archivo entero. Si la cabecera resulta ser WDF1
+// (archivo antiguo) o el streaming falla, ofrece la descarga completa
+// de siempre.
+class TelegramPlayerActivity : AppCompatActivity() {
+
+    private var player: ExoPlayer? = null
+    private lateinit var status: TextView
+    private lateinit var fallbackButton: Button
+    private var entry: TelegramEntry? = null
+
+    companion object {
+        const val EXTRA_ENTRY_KEY = "entry_key"
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val key = intent.getStringExtra(EXTRA_ENTRY_KEY) ?: ""
+        entry = TelegramIndex.load(this).firstOrNull { it.key == key }
+        val current = entry
+        if (current == null) {
+            Toast.makeText(this, "Entrada no encontrada", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        title = current.name
+        val root = FrameLayout(this)
+        val playerView = PlayerView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        root.addView(playerView)
+        status = TextView(this).apply {
+            text = "Preparando streaming cifrado…"
+            setPadding(32, 32, 32, 32)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        }
+        root.addView(status)
+        fallbackButton = Button(this).apply {
+            text = "Descargar completo y abrir"
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            )
+            setOnClickListener { downloadFull() }
+        }
+        root.addView(fallbackButton)
+        setContentView(root)
+
+        Thread {
+            try {
+                val reader = TelegramService.openWdf2Stream(this, current)
+                runOnUiThread { startPlayer(playerView, current, reader) }
+            } catch (e: Wdf2StreamReader.NotWdf2Exception) {
+                // WDF1 antiguo: descarga completa como hasta ahora.
+                runOnUiThread {
+                    status.text = "Formato antiguo (WDF1): descargando completo…"
+                    downloadFull()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    status.text = "Error de streaming: ${e.message}"
+                    fallbackButton.visibility = View.VISIBLE
+                }
+            }
+        }.start()
+    }
+
+    private fun startPlayer(
+        playerView: PlayerView, entry: TelegramEntry, reader: Wdf2StreamReader
+    ) {
+        val exoPlayer = ExoPlayer.Builder(this).build()
+        player = exoPlayer
+        playerView.player = exoPlayer
+        val mediaItem = MediaItem.Builder()
+            .setUri(Uri.parse("wdf2://telegram/${entry.originalMessageId ?: 0}"))
+            .setMimeType(entry.mimeType)
+            .build()
+        val source = ProgressiveMediaSource.Factory(Wdf2DataSource.Factory(reader))
+            .createMediaSource(mediaItem)
+        exoPlayer.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    status.visibility = View.GONE
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                status.visibility = View.VISIBLE
+                status.text = "Error al reproducir: ${error.message}"
+                fallbackButton.visibility = View.VISIBLE
+            }
+        })
+        exoPlayer.setMediaSource(source)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
+
+    private fun downloadFull() {
+        val current = entry ?: return
+        fallbackButton.visibility = View.GONE
+        status.visibility = View.VISIBLE
+        status.text = "Descargando de Telegram…"
+        Thread {
+            try {
+                val file = TelegramService.downloadEntry(this, current) { _, _ -> }
+                runOnUiThread {
+                    TelegramActions.openDownloaded(this, file, current.mimeType)
+                    finish()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    status.text = "Error: ${e.message}"
+                    fallbackButton.visibility = View.VISIBLE
+                }
+            }
+        }.start()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        player?.playWhenReady = false
+    }
+
+    override fun onDestroy() {
+        player?.release()
+        player = null
+        super.onDestroy()
     }
 }

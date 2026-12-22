@@ -124,7 +124,7 @@ object WdFotosBackup {
             .put("app", "wdFotos")
             .put("kind", "full-backup")
             .put("version", 1)
-            .put("appVersion", "ytdltel-1.9.2.1")
+            .put("appVersion", "ytdltel-1.9.2.2")
             .put("prefs", prefMap)
             .put("secure", secure)
     }

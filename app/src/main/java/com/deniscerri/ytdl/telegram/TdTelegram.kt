@@ -28,7 +28,15 @@ data class TelegramHistoryMessage(
     val fileName: String,
     val fileSize: Long,
     val mimeType: String,
-    val isPhoto: Boolean
+    val isPhoto: Boolean,
+    val fileId: Int = 0
+)
+
+// Archivo de Telegram localizado por chat+mensaje, listo para pedir
+// rangos cifrados a TDLib sin descargar el archivo entero.
+data class TelegramFileRef(
+    val fileId: Int,
+    val size: Long
 )
 
 // Cliente de cuenta de Telegram con TDLib nativo (libtdjni, solo
@@ -448,6 +456,92 @@ object TdTelegram {
         throw Exception("Telegram: descarga sin completar (60 min)")
     }
 
+    // Localiza el archivo de un mensaje sin descargarlo.
+    fun messageFileRef(chatId: Long, messageId: Long): TelegramFileRef {
+        if (!isAuthorized) throw Exception("Telegram: sesión de cuenta no iniciada")
+        val effectiveChat = if (chatId != 0L) {
+            try {
+                request(TdApi.GetChat(chatId))
+            } catch (e: Exception) {
+            }
+            chatId
+        } else {
+            savedMessages()
+        }
+        val message = request(TdApi.GetMessage(effectiveChat, messageId)) as TdApi.Message
+        val file = fileFromContent(message.content)
+            ?: throw Exception("Telegram: el mensaje no contiene un archivo")
+        val size = if (file.size > 0) file.size else file.expectedSize
+        return TelegramFileRef(file.id, size)
+    }
+
+    // Estado actual de un archivo en TDLib (ventana de descarga:
+    // downloadOffset + downloadedPrefixSize es lo ya legible en disco;
+    // TDLib mantiene una sola ventana contigua por archivo).
+    fun fileState(fileId: Int): TdApi.File =
+        request(TdApi.GetFile(fileId)) as TdApi.File
+
+    // Apunta la ventana de descarga a [offset, offset+limit): TDLib
+    // descarga solo esa parte (limit 0 = hasta el final) y libera lo
+    // que quede fuera de la ventana al reapuntar.
+    fun startDownloadRange(fileId: Int, offset: Long, limit: Long): TdApi.File =
+        request(TdApi.DownloadFile(fileId, 32, offset, limit, false)) as TdApi.File
+
+    // Lee bytes ya descargados del archivo local de TDLib. Solo es
+    // válido dentro de la ventana descargada o con la descarga completa.
+    fun readLocalRange(path: String, offset: Long, length: Int): ByteArray {
+        val out = ByteArray(length)
+        java.io.RandomAccessFile(path, "r").use { file ->
+            file.seek(offset)
+            file.readFully(out)
+        }
+        return out
+    }
+
+    // Descarga bloqueante de un rango concreto y devuelve sus bytes:
+    // pide a TDLib solo [offset, offset+length) y espera a que la
+    // ventana cubra el rango. No descarga el archivo entero salvo que
+    // ya estuviera completo en el dispositivo.
+    fun downloadFileRange(
+        fileId: Int, offset: Long, length: Int, timeoutMs: Long = 120_000
+    ): ByteArray {
+        if (!isAuthorized) throw Exception("Telegram: sesión de cuenta no iniciada")
+        require(offset >= 0 && length > 0) { "rango no válido" }
+        val neededEnd = offset + length
+        var state = fileState(fileId)
+        fun ready(f: TdApi.File): String? {
+            val local = f.local ?: return null
+            val path = local.path?.takeIf { it.isNotEmpty() } ?: return null
+            if (!java.io.File(path).isFile) return null
+            val covered = local.isDownloadingCompleted ||
+                local.downloadOffset + local.downloadedPrefixSize >= neededEnd &&
+                local.downloadOffset <= offset
+            return if (covered) path else null
+        }
+        ready(state)?.let { return readLocalRange(it, offset, length) }
+        state = startDownloadRange(fileId, offset, length.toLong())
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastRequest = System.currentTimeMillis()
+        while (System.currentTimeMillis() < deadline) {
+            ready(state)?.let { return readLocalRange(it, offset, length) }
+            val local = state.local
+            if (local != null && !local.isDownloadingActive &&
+                !local.isDownloadingCompleted && local.canBeDownloaded &&
+                System.currentTimeMillis() - lastRequest > 2_000
+            ) {
+                state = startDownloadRange(fileId, offset, length.toLong())
+                lastRequest = System.currentTimeMillis()
+            } else {
+                Thread.sleep(150)
+                state = fileState(fileId)
+            }
+        }
+        throw Exception(
+            "Telegram: no se pudo descargar el rango $offset..$neededEnd " +
+                "en ${timeoutMs / 1000} s"
+        )
+    }
+
     // Historial de documentos/fotos del chat, reciente primero.
     fun chatHistoryDocuments(
         chatId: Long, fromMessageId: Long = 0, limit: Int = 100
@@ -473,7 +567,8 @@ object TdTelegram {
                                 if (it.size > 0) it.size else it.expectedSize
                             } ?: 0L,
                             mimeType = doc?.mimeType ?: "",
-                            isPhoto = false
+                            isPhoto = false,
+                            fileId = file?.id ?: 0
                         )
                     )
                 }
@@ -489,7 +584,8 @@ object TdTelegram {
                                 if (it.size > 0) it.size else it.expectedSize
                             } ?: 0L,
                             mimeType = "image/jpeg",
-                            isPhoto = true
+                            isPhoto = true,
+                            fileId = file?.id ?: 0
                         )
                     )
                 }

@@ -127,8 +127,19 @@ data class TelegramEntry(
     val thumbFile: String?,
     val viaClient: Boolean?,
     val tags: String = "",
-    val userText: String = ""
+    val userText: String = "",
+    // Formato de cifrado del original: "WDF2" (vídeo/audio nuevos,
+    // reproducible en streaming), "WDF1" (resto y archivos antiguos) o
+    // null si aún no se sabe (índices de wdFotos sin este campo: se
+    // detecta por la cabecera al abrirlo). Son claves extra del JSON:
+    // wdFotos las ignora al importar y la compatibilidad se mantiene.
+    val format: String? = null,
+    val streaming: Boolean = false
 ) {
+    val isStreamable: Boolean
+        get() = encrypted && (format == "WDF2" || streaming) &&
+            (isVideo || isAudio)
+
     val isVideo: Boolean
         get() = (mimeType ?: "").startsWith("video/") ||
             name.lowercase().let {
@@ -184,6 +195,8 @@ data class TelegramEntry(
         put("viaClient", viaClient ?: JSONObject.NULL)
         put("tags", tags)
         put("userText", userText)
+        put("format", format ?: JSONObject.NULL)
+        put("streaming", streaming)
     }
 
     companion object {
@@ -215,7 +228,9 @@ data class TelegramEntry(
                 thumbFile = stringOrNull("thumbFile"),
                 viaClient = if (j.isNull("viaClient")) null else j.optBoolean("viaClient"),
                 tags = j.optString("tags"),
-                userText = j.optString("userText")
+                userText = j.optString("userText"),
+                format = stringOrNull("format"),
+                streaming = j.optBoolean("streaming")
             )
         }
     }
@@ -292,7 +307,14 @@ object TelegramIndex {
                 chatId = existing.chatId ?: entry.chatId,
                 chatTitle = existing.chatTitle ?: entry.chatTitle,
                 thumbFile = existing.thumbFile ?: entry.thumbFile,
-                viaClient = existing.viaClient ?: entry.viaClient
+                viaClient = existing.viaClient ?: entry.viaClient,
+                // La cabecera leída al reconstruir manda sobre lo que
+                // se suponía: formato, streaming, cifrado y tamaño real.
+                format = entry.format ?: existing.format,
+                streaming = entry.streaming || existing.streaming,
+                encrypted = if (entry.format != null) entry.encrypted
+                else existing.encrypted,
+                size = if (entry.format != null) entry.size else existing.size
             )
         }
         if (merged == existing) return false
