@@ -261,4 +261,5 @@ Autor: Ángel.
 
 ### 1.9.2.3
 
+- Nombre visible «ytdltel», icono azul e identificador propio para instalarse junto a YTDLnis sin sustituirla.
 - La pestaña Telegram sustituye a Terminal en la navegación principal, a la derecha de Cola; Terminal sigue accesible desde Más.
