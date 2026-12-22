@@ -211,3 +211,18 @@ height="80">](https://www.buymeacoffee.com/deniscerri)
 
 
 and to a lot of other people, such as contributors.
+
+## Telegram compatible con wdFotos (1.9.2.1)
+
+Pestaña Telegram a la derecha de Cola con galería/tarjetas, filtro
+Todo/Imágenes/Vídeos/Audio, búsqueda por nombre original y etiquetas o
+texto locales por archivo (nunca en el pie de Telegram). Desde
+Descargas, la hoja de cada archivo añade Play y «Subir a Telegram»
+entre Quitar y Volver a descargar. La subida es como en wdFotos:
+cuenta propia con TDLib (bot de respaldo), selector de destino,
+cifrado WDF1, nombres opacos `.bin` sin texto, preview primero e
+índice local con previews. En Más → Ajustes de Telegram están la
+cuenta, el destino, el bot, el cifrado y exportar/importar la copia
+`.wdfotos` totalmente compatible: al importar una copia de wdFotos
+solo se rellena lo de Telegram, sin tocar los ajustes de ytdltel.
+Autor: Ángel.

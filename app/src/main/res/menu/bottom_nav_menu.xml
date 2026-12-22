@@ -18,6 +18,11 @@
         android:visible="true"
         android:id="@+id/downloadQueueMainFragment"/>
 
+    <item android:title="@string/telegram"
+        android:icon="@drawable/ic_telegram"
+        android:visible="true"
+        android:id="@+id/telegramFragment"/>
+
     <item android:title="@string/terminal"
         android:icon="@drawable/ic_terminal"
         android:visible="false"

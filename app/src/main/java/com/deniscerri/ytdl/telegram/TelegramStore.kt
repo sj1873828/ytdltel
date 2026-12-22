@@ -1,0 +1,350 @@
+package com.deniscerri.ytdl.telegram
+
+import android.content.Context
+import android.os.Build
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.SecureRandom
+
+// Ajustes de Telegram e índice local, con los mismos campos que el JSON
+// de pho (telegram_db.dart) para que el histórico sea intercambiable.
+// Los secretos viven en SecureStore; el resto en preferencias privadas.
+// Las previews viven en almacenamiento interno privado, unidas a
+// chat+mensaje: telegram_previews/tg_<chatId>_<messageId>.jpg.
+object TelegramSettings {
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences("ytdltel_telegram", Context.MODE_PRIVATE)
+
+    fun apiId(context: Context): String = SecureStore.get(context, "tg_api_id")
+    fun apiHash(context: Context): String = SecureStore.get(context, "tg_api_hash")
+    fun phone(context: Context): String = SecureStore.get(context, "tg_phone")
+    fun botToken(context: Context): String = SecureStore.get(context, "tg_bot_token")
+    fun encryptionPassword(context: Context): String =
+        SecureStore.get(context, "encryption_password")
+
+    fun saveClient(context: Context, apiId: String, apiHash: String, phone: String) {
+        SecureStore.put(context, "tg_api_id", apiId.trim())
+        SecureStore.put(context, "tg_api_hash", apiHash.trim())
+        SecureStore.put(context, "tg_phone", normalizePhone(phone))
+    }
+
+    fun saveBot(context: Context, token: String, chatId: String, topicId: String) {
+        SecureStore.put(context, "tg_bot_token", token.trim())
+        prefs(context).edit()
+            .putString("tg_bot_chat_id", chatId.trim())
+            .putString("tg_topic_id", topicId.trim())
+            .apply()
+    }
+
+    fun saveEncryptionPassword(context: Context, password: String) =
+        SecureStore.put(context, "encryption_password", password)
+
+    fun botChatId(context: Context): String =
+        prefs(context).getString("tg_bot_chat_id", "") ?: ""
+
+    fun topicId(context: Context): Long? =
+        prefs(context).getString("tg_topic_id", "")?.toLongOrNull()
+
+    fun targetChatId(context: Context): Long =
+        prefs(context).getLong("tg_target_chat_id", 0L)
+
+    fun targetChatTitle(context: Context): String =
+        prefs(context).getString("tg_target_chat_title", "") ?: ""
+
+    fun saveTarget(context: Context, chatId: Long, title: String) {
+        prefs(context).edit()
+            .putLong("tg_target_chat_id", chatId)
+            .putString("tg_target_chat_title", title)
+            .apply()
+    }
+
+    fun encryptByDefault(context: Context): Boolean =
+        prefs(context).getBoolean("tg_encrypt", true)
+
+    fun saveEncryptByDefault(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean("tg_encrypt", value).apply()
+    }
+
+    fun clientConfigured(context: Context): Boolean =
+        apiId(context).isNotEmpty() && apiHash(context).isNotEmpty() &&
+            phone(context).isNotEmpty()
+
+    fun botConfigured(context: Context): Boolean =
+        botToken(context).isNotEmpty() && botChatId(context).isNotEmpty()
+
+    fun configured(context: Context): Boolean =
+        clientConfigured(context) || botConfigured(context)
+
+    fun deviceId(context: Context): String {
+        val prefs = prefs(context)
+        var id = prefs.getString("wd_device_id", "") ?: ""
+        if (id.isEmpty()) {
+            val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            id = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString("wd_device_id", id).apply()
+        }
+        return id
+    }
+
+    fun deviceName(): String = Build.MODEL ?: "Android"
+
+    // Como en pho: número español de 9 dígitos sin prefijo -> +34.
+    fun normalizePhone(raw: String): String {
+        val phone = raw.trim().replace(" ", "")
+        if (phone.startsWith("+")) return phone
+        val digits = phone.filter { it.isDigit() }
+        return if (digits.length == 9) "+34$digits" else "+$digits"
+    }
+
+    fun opaqueName(): String {
+        val bytes = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        return bytes.joinToString("") { "%02x".format(it) } + ".bin"
+    }
+}
+
+data class TelegramEntry(
+    val key: String,
+    val localId: String,
+    val name: String,
+    val date: String,
+    val uploadedAt: String,
+    val deviceId: String,
+    val deviceName: String,
+    val encrypted: Boolean,
+    val topicId: Long?,
+    val size: Long,
+    val mimeType: String?,
+    val originalMessageId: Long?,
+    val originalFileId: String?,
+    val originalFileUniqueId: String?,
+    val previewMessageId: Long?,
+    val previewFileId: String?,
+    val remoteName: String?,
+    val chatId: Long?,
+    val chatTitle: String?,
+    val thumbFile: String?,
+    val viaClient: Boolean?,
+    val tags: String = "",
+    val userText: String = ""
+) {
+    val isVideo: Boolean
+        get() = (mimeType ?: "").startsWith("video/") ||
+            name.lowercase().let {
+                it.endsWith(".mp4") || it.endsWith(".mov") || it.endsWith(".mkv") ||
+                    it.endsWith(".webm") || it.endsWith(".avi") || it.endsWith(".m4v") ||
+                    it.endsWith(".3gp")
+            }
+
+    val isImage: Boolean
+        get() = (mimeType ?: "").startsWith("image/") ||
+            name.lowercase().let {
+                it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".png") ||
+                    it.endsWith(".webp") || it.endsWith(".gif") || it.endsWith(".heic")
+            }
+
+    val isAudio: Boolean
+        get() = (mimeType ?: "").startsWith("audio/") ||
+            name.lowercase().let {
+                it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".opus") ||
+                    it.endsWith(".ogg") || it.endsWith(".wav") || it.endsWith(".flac")
+            }
+
+    val fingerprint: String get() = "$name|$date|$size"
+
+    val previewFileName: String
+        get() {
+            val mid = originalMessageId
+            return if (mid != null && mid != 0L) "tg_${chatId ?: 0}_$mid.jpg"
+            else "tg_${key.hashCode().toUInt().toString(16)}.jpg"
+        }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("key", key)
+        put("localId", localId)
+        put("name", name)
+        put("date", date)
+        put("uploadedAt", uploadedAt)
+        put("deviceId", deviceId)
+        put("deviceName", deviceName)
+        put("encrypted", encrypted)
+        put("topicId", topicId ?: JSONObject.NULL)
+        put("size", size)
+        put("mimeType", mimeType ?: JSONObject.NULL)
+        put("originalMessageId", originalMessageId ?: JSONObject.NULL)
+        put("originalFileId", originalFileId ?: JSONObject.NULL)
+        put("originalFileUniqueId", originalFileUniqueId ?: JSONObject.NULL)
+        put("previewMessageId", previewMessageId ?: JSONObject.NULL)
+        put("previewFileId", previewFileId ?: JSONObject.NULL)
+        put("remoteName", remoteName ?: JSONObject.NULL)
+        put("chatId", chatId ?: JSONObject.NULL)
+        put("chatTitle", chatTitle ?: JSONObject.NULL)
+        put("thumbFile", thumbFile ?: JSONObject.NULL)
+        put("viaClient", viaClient ?: JSONObject.NULL)
+        put("tags", tags)
+        put("userText", userText)
+    }
+
+    companion object {
+        fun fromJson(j: JSONObject): TelegramEntry {
+            fun longOrNull(name: String): Long? =
+                if (j.isNull(name)) null else j.optLong(name).takeIf { j.has(name) }
+            fun stringOrNull(name: String): String? =
+                if (j.isNull(name)) null else j.optString(name).takeIf { it.isNotEmpty() }
+            return TelegramEntry(
+                key = j.optString("key"),
+                localId = j.optString("localId"),
+                name = j.optString("name"),
+                date = j.optString("date"),
+                uploadedAt = j.optString("uploadedAt"),
+                deviceId = j.optString("deviceId"),
+                deviceName = j.optString("deviceName"),
+                encrypted = j.optBoolean("encrypted"),
+                topicId = longOrNull("topicId"),
+                size = j.optLong("size"),
+                mimeType = stringOrNull("mimeType"),
+                originalMessageId = longOrNull("originalMessageId"),
+                originalFileId = stringOrNull("originalFileId"),
+                originalFileUniqueId = stringOrNull("originalFileUniqueId"),
+                previewMessageId = longOrNull("previewMessageId"),
+                previewFileId = stringOrNull("previewFileId"),
+                remoteName = stringOrNull("remoteName"),
+                chatId = longOrNull("chatId"),
+                chatTitle = stringOrNull("chatTitle"),
+                thumbFile = stringOrNull("thumbFile"),
+                viaClient = if (j.isNull("viaClient")) null else j.optBoolean("viaClient"),
+                tags = j.optString("tags"),
+                userText = j.optString("userText")
+            )
+        }
+    }
+}
+
+object TelegramIndex {
+
+    @Volatile
+    var entries: List<TelegramEntry> = emptyList()
+        private set
+
+    @Volatile
+    var lastError: String = ""
+
+    fun recordError(message: String) {
+        lastError = message
+    }
+
+    private fun indexFile(context: Context): File =
+        File(context.filesDir, "telegram_index.json")
+
+    fun previewsDir(context: Context): File =
+        File(context.filesDir, "telegram_previews").apply { mkdirs() }
+
+    @Synchronized
+    fun load(context: Context): List<TelegramEntry> {
+        val file = indexFile(context)
+        entries = if (!file.exists()) {
+            emptyList()
+        } else {
+            try {
+                val root = JSONObject(file.readText())
+                val array = root.optJSONArray("entries") ?: JSONArray()
+                (0 until array.length()).map { TelegramEntry.fromJson(array.getJSONObject(it)) }
+                    .sortedByDescending { it.uploadedAt }
+            } catch (e: Exception) {
+                recordError("Índice de Telegram ilegible: ${e.message}")
+                emptyList()
+            }
+        }
+        return entries
+    }
+
+    @Synchronized
+    private fun save(context: Context) {
+        val array = JSONArray()
+        entries.forEach { array.put(it.toJson()) }
+        val root = JSONObject().put("entries", array)
+        val tmp = File(context.filesDir, "telegram_index.json.tmp")
+        tmp.writeText(root.toString())
+        tmp.renameTo(indexFile(context))
+    }
+
+    @Synchronized
+    fun upsert(context: Context, entry: TelegramEntry) {
+        load(context)
+        entries = (entries.filter { it.key != entry.key } + entry)
+            .sortedByDescending { it.uploadedAt }
+        save(context)
+    }
+
+    // Reconstrucción: rellena sin duplicar ni pisar datos conocidos
+    // (nombre real, fecha de la foto). Devuelve true si cambió algo.
+    @Synchronized
+    fun upsertReconstructed(context: Context, entry: TelegramEntry): Boolean {
+        load(context)
+        val existing = entries.firstOrNull { it.key == entry.key }
+        val merged = if (existing == null) {
+            entry
+        } else {
+            existing.copy(
+                previewMessageId = existing.previewMessageId ?: entry.previewMessageId,
+                remoteName = existing.remoteName ?: entry.remoteName,
+                chatId = existing.chatId ?: entry.chatId,
+                chatTitle = existing.chatTitle ?: entry.chatTitle,
+                thumbFile = existing.thumbFile ?: entry.thumbFile,
+                viaClient = existing.viaClient ?: entry.viaClient
+            )
+        }
+        if (merged == existing) return false
+        entries = (entries.filter { it.key != entry.key } + merged)
+            .sortedByDescending { it.uploadedAt }
+        save(context)
+        return true
+    }
+
+    @Synchronized
+    fun remove(context: Context, key: String) {
+        load(context)
+        val entry = entries.firstOrNull { it.key == key }
+        entries = entries.filter { it.key != key }
+        save(context)
+        if (entry != null) {
+            try { previewFile(context, entry)?.delete() } catch (e: Exception) { }
+        }
+    }
+
+    @Synchronized
+    fun replaceAll(context: Context, newEntries: List<TelegramEntry>) {
+        entries = newEntries.sortedByDescending { it.uploadedAt }
+        save(context)
+    }
+
+    fun containsFingerprint(fingerprint: String): Boolean =
+        entries.any { it.fingerprint == fingerprint }
+
+    fun previewFile(context: Context, entry: TelegramEntry): File? {
+        val name = entry.thumbFile ?: entry.previewFileName
+        val file = File(previewsDir(context), name)
+        return if (file.exists() && file.length() > 0) file else null
+    }
+
+    fun savePreview(
+        context: Context, chatId: Long, messageId: Long, jpeg: ByteArray
+    ): String {
+        val name = "tg_${chatId}_$messageId.jpg"
+        File(previewsDir(context), name).writeBytes(jpeg)
+        return name
+    }
+
+    @Synchronized
+    fun updateTags(context: Context, key: String, tags: String, userText: String) {
+        load(context)
+        entries = entries.map {
+            if (it.key == key) it.copy(tags = tags, userText = userText) else it
+        }
+        save(context)
+    }
+
+    fun countLocalPreviews(context: Context): Int =
+        entries.count { previewFile(context, it) != null }
+}

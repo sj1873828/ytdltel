@@ -133,6 +133,21 @@
                 app:drawableStartCompat="@drawable/baseline_calendar_month_24" />
 
             <TextView
+                android:id="@+id/telegram_settings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:drawablePadding="35dp"
+                android:textSize="16sp"
+                android:clickable="true"
+                android:focusable="true"
+                android:background="?android:attr/selectableItemBackground"
+                android:paddingVertical="15dp"
+                android:text="@string/telegram_settings"
+                android:textStyle="bold"
+                android:paddingHorizontal="15dp"
+                app:drawableStartCompat="@drawable/ic_telegram" />
+
+            <TextView
                 android:id="@+id/terminate"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

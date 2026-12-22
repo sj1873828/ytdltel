@@ -362,6 +362,10 @@
             </intent-filter>
         </activity>
         <activity
+            android:name=".ui.telegram.TelegramSettingsActivity"
+            android:configChanges="smallestScreenSize|layoutDirection|orientation|screenSize"
+            android:exported="false" />
+        <activity
             android:name=".ui.more.terminal.TerminalActivity"
             android:configChanges="smallestScreenSize|layoutDirection|orientation|screenSize"
             android:exported="true"

@@ -107,6 +107,10 @@
             app:destination="@id/downloadLogFragment" />
     </fragment>
     <fragment
+        android:id="@+id/telegramFragment"
+        android:name="com.deniscerri.ytdl.ui.telegram.TelegramFragment"
+        android:label="TelegramFragment" />
+    <fragment
         android:id="@+id/downloadLogListFragment"
         android:name="com.deniscerri.ytdl.ui.more.downloadLogs.DownloadLogListFragment"
         android:label="DownloadLogListFragment" >

@@ -239,6 +239,17 @@
 
             <Button
                 style="@style/Widget.App.Button.ElevatedButton.Flat"
+                android:id="@+id/bottomsheet_telegram_button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/upload_to_telegram"
+                android:outlineProvider="none"
+                android:stateListAnimator="@null"
+                android:layout_marginEnd="10dp"
+                app:icon="@drawable/ic_telegram" />
+
+            <Button
+                style="@style/Widget.App.Button.ElevatedButton.Flat"
                 android:id="@+id/bottomsheet_open_file_button"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -262,7 +273,18 @@
 
         </LinearLayout>
 
-    </LinearLayout>
+        <Button
+            android:id="@+id/bottomsheet_play_button"
+            style="@style/Widget.App.Button.ElevatedButton.Flat"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginHorizontal="10dp"
+            android:layout_marginBottom="10dp"
+            android:outlineProvider="none"
+            android:stateListAnimator="@null"
+            app:icon="@drawable/ic_lyrics_play"
+            android:text="@string/play" />
 
+    </LinearLayout>
 
 </FrameLayout>

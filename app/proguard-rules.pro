@@ -131,3 +131,7 @@
 
 -keepattributes RuntimeVisibleAnnotations,AnnotationDefault
 -dontobfuscate
+
+# TDLib: JNI busca TdApi por nombre, no renombrar ni podar.
+-keep class org.drinkless.tdlib.** { *; }
+-dontwarn org.drinkless.tdlib.**

@@ -970,6 +970,18 @@ object UiUtil {
             true
         }
 
+        val telegramUpload = bottomSheet.findViewById<Button>(R.id.bottomsheet_telegram_button)
+        telegramUpload?.visibility = if (isPresent) View.VISIBLE else View.GONE
+        telegramUpload?.setOnClickListener {
+            com.deniscerri.ytdl.ui.telegram.TelegramActions.uploadHistoryItem(context, item)
+            bottomSheet.dismiss()
+        }
+        val play = bottomSheet.findViewById<Button>(R.id.bottomsheet_play_button)
+        play?.visibility = if (isPresent) View.VISIBLE else View.GONE
+        play?.setOnClickListener {
+            openOrShareFiles(context, item.downloadPath, true)
+        }
+
         if (!isPresent) openFile.visibility = View.GONE
         else redownload.visibility = View.GONE
 

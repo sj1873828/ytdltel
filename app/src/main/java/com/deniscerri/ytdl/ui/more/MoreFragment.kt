@@ -24,6 +24,7 @@ import com.deniscerri.ytdl.R
 import com.deniscerri.ytdl.database.viewmodel.DownloadViewModel
 import com.deniscerri.ytdl.ui.more.settings.SettingsActivity
 import com.deniscerri.ytdl.ui.more.terminal.TerminalActivity
+import com.deniscerri.ytdl.ui.telegram.TelegramSettingsActivity
 import com.deniscerri.ytdl.util.NavbarUtil
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -41,6 +42,7 @@ class MoreFragment : Fragment() {
     private lateinit var cookies: TextView
     private lateinit var observeSources: TextView
     private lateinit var terminateApp: TextView
+    private lateinit var telegramSettings: TextView
     private lateinit var settings: TextView
     private lateinit var mainActivity: MainActivity
     private lateinit var downloadViewModel: DownloadViewModel
@@ -66,6 +68,7 @@ class MoreFragment : Fragment() {
         cookies = view.findViewById(R.id.cookies)
         observeSources = view.findViewById(R.id.observe_sources)
         terminateApp = view.findViewById(R.id.terminate)
+        telegramSettings = view.findViewById(R.id.telegram_settings)
         settings = view.findViewById(R.id.settings)
 
         val appIcon = view.findViewById<ImageView>(R.id.app_icon)
@@ -88,7 +91,7 @@ class MoreFragment : Fragment() {
         terminal.isVisible = !showingTerminal
         downloads.isVisible = !showingDownloads
         downloadQueue.isVisible = !showingDownloadQueue
-        GroupedListUtil.applyToViews(listOf(terminal, logs, commandTemplates, downloads, downloadQueue, cookies, observeSources, terminateApp))
+        GroupedListUtil.applyToViews(listOf(terminal, logs, commandTemplates, downloads, downloadQueue, cookies, observeSources, telegramSettings, terminateApp))
         GroupedListUtil.applyToViews(listOf(settings))
 
         terminal.setOnClickListener {
@@ -118,6 +121,10 @@ class MoreFragment : Fragment() {
 
         observeSources.setOnClickListener {
             findNavController().navigate(R.id.observeSourcesFragment)
+        }
+
+        telegramSettings.setOnClickListener {
+            startActivity(Intent(context, TelegramSettingsActivity::class.java))
         }
 
         terminateApp.setOnClickListener {

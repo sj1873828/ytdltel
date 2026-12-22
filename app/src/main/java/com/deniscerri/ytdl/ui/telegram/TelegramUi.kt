@@ -1,0 +1,602 @@
+package com.deniscerri.ytdl.ui.telegram
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.MimeTypeMap
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import androidx.core.widget.doAfterTextChanged
+import androidx.fragment.app.Fragment
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.deniscerri.ytdl.R
+import com.deniscerri.ytdl.database.enums.DownloadType
+import com.deniscerri.ytdl.database.models.HistoryItem
+import com.deniscerri.ytdl.telegram.TdTelegram
+import com.deniscerri.ytdl.telegram.TelegramEntry
+import com.deniscerri.ytdl.telegram.TelegramIndex
+import com.deniscerri.ytdl.telegram.TelegramService
+import com.deniscerri.ytdl.telegram.TelegramSettings
+import com.deniscerri.ytdl.telegram.TgUploadFile
+import com.deniscerri.ytdl.telegram.WdFotosBackup
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import java.io.File
+
+// Interfaz Telegram compatible con wdFotos: pestaña con galería/tarjetas,
+// búsqueda por nombre original y etiquetas locales, y ajustes completos
+// con exportar/importar la copia .wdfotos. Las etiquetas y el texto del
+// usuario viven solo en el índice local, nunca en el pie de Telegram.
+object TelegramActions {
+
+    fun mimeFor(file: File, type: DownloadType?): String? {
+        val ext = file.extension.lowercase()
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        return when (type) {
+            DownloadType.video -> "video/mp4"
+            DownloadType.audio -> "audio/mpeg"
+            else -> "application/octet-stream"
+        }
+    }
+
+    fun uploadHistoryItem(activity: Activity, item: HistoryItem) {
+        val files = item.downloadPath.map { File(it) }.filter { it.isFile }
+        if (files.isEmpty()) {
+            Toast.makeText(activity, "El archivo ya no está en el dispositivo", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!TelegramSettings.configured(activity)) {
+            Toast.makeText(
+                activity,
+                "Configura Telegram en Más → Ajustes de Telegram",
+                Toast.LENGTH_LONG
+            ).show()
+            activity.startActivity(Intent(activity, TelegramSettingsActivity::class.java))
+            return
+        }
+        Toast.makeText(activity, "Subiendo a Telegram…", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val uploads = files.map {
+                    TgUploadFile(it, it.name, mimeFor(it, item.type), item.time)
+                }
+                val result = TelegramService.uploadItems(activity, uploads, false) { _, _, _ -> }
+                activity.runOnUiThread {
+                    val msg = when {
+                        result.failed > 0 -> "Error al subir: ${result.errors.firstOrNull() ?: ""}"
+                        result.uploaded > 0 -> "Subido a Telegram"
+                        else -> "Ya estaba subido a Telegram"
+                    }
+                    Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                activity.runOnUiThread {
+                    Toast.makeText(activity, "Error al subir: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    fun openDownloaded(activity: Activity, file: File, mime: String?) {
+        try {
+            val uri = FileProvider.getUriForFile(
+                activity, activity.packageName + ".fileprovider", file
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(activity, "Sin aplicación para abrirlo: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+}
+
+class TelegramFragment : Fragment() {
+
+    private var filter = "todo"
+    private var query = ""
+    private var gridMode = true
+    private lateinit var recycler: RecyclerView
+    private lateinit var emptyText: TextView
+    private var shown: List<TelegramEntry> = emptyList()
+
+    override fun onCreateView(
+        inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
+    ): View {
+        val ctx = requireContext()
+        val prefs = ctx.getSharedPreferences("ytdltel_telegram", 0)
+        gridMode = prefs.getBoolean("tg_grid_mode", true)
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 16, 24, 0)
+        }
+        val searchRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        val search = EditText(ctx).apply {
+            hint = "Buscar por nombre, etiqueta o texto"
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            doAfterTextChanged {
+                query = it?.toString()?.trim()?.lowercase() ?: ""
+                refresh()
+            }
+        }
+        val toggle = Button(ctx).apply {
+            text = if (gridMode) "Tarjetas" else "Galería"
+            setOnClickListener {
+                gridMode = !gridMode
+                prefs.edit().putBoolean("tg_grid_mode", gridMode).apply()
+                text = if (gridMode) "Tarjetas" else "Galería"
+                refresh()
+            }
+        }
+        searchRow.addView(search)
+        searchRow.addView(toggle)
+        root.addView(searchRow)
+
+        val chips = ChipGroup(ctx).apply { isSingleSelection = true }
+        listOf("todo" to "Todo", "imagen" to "Imágenes", "video" to "Vídeos", "audio" to "Audio")
+            .forEach { (key, label) ->
+                val chip = Chip(ctx).apply {
+                    text = label
+                    isCheckable = true
+                    isChecked = key == filter
+                    setOnClickListener {
+                        filter = key
+                        refresh()
+                    }
+                }
+                chips.addView(chip)
+            }
+        root.addView(chips)
+
+        emptyText = TextView(ctx).apply {
+            text = "Sin archivos de Telegram todavía. Sube uno desde Descargas o " +
+                "importa tu copia .wdfotos en Más → Ajustes de Telegram."
+            setPadding(8, 32, 8, 8)
+        }
+        root.addView(emptyText)
+
+        recycler = RecyclerView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        root.addView(recycler)
+        return root
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refresh()
+    }
+
+    private fun refresh() {
+        if (!::recycler.isInitialized) return
+        val ctx = requireContext()
+        val all = TelegramIndex.load(ctx)
+        shown = all.filter { entry ->
+            val typeOk = when (filter) {
+                "imagen" -> entry.isImage
+                "video" -> entry.isVideo
+                "audio" -> entry.isAudio
+                else -> true
+            }
+            val queryOk = query.isEmpty() ||
+                entry.name.lowercase().contains(query) ||
+                entry.tags.lowercase().contains(query) ||
+                entry.userText.lowercase().contains(query)
+            typeOk && queryOk
+        }
+        emptyText.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
+        recycler.layoutManager = if (gridMode) {
+            GridLayoutManager(ctx, 3)
+        } else {
+            LinearLayoutManager(ctx)
+        }
+        recycler.adapter = EntryAdapter(shown, gridMode,
+            onClick = { openEntry(it) },
+            onLongClick = { editTags(it) })
+    }
+
+    private fun openEntry(entry: TelegramEntry) {
+        val activity = requireActivity()
+        Toast.makeText(activity, "Descargando de Telegram…", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val file = TelegramService.downloadEntry(activity, entry) { _, _ -> }
+                activity.runOnUiThread {
+                    TelegramActions.openDownloaded(activity, file, entry.mimeType)
+                    refresh()
+                }
+            } catch (e: Exception) {
+                activity.runOnUiThread {
+                    Toast.makeText(activity, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun editTags(entry: TelegramEntry) {
+        val ctx = requireContext()
+        val layout = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 16, 48, 0)
+        }
+        val tagsInput = EditText(ctx).apply {
+            hint = "Etiquetas separadas por comas"
+            setText(entry.tags)
+        }
+        val textInput = EditText(ctx).apply {
+            hint = "Texto para buscar"
+            setText(entry.userText)
+        }
+        layout.addView(tagsInput)
+        layout.addView(textInput)
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle(entry.name)
+            .setView(layout)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Guardar") { _, _ ->
+                TelegramIndex.updateTags(
+                    ctx, entry.key,
+                    tagsInput.text.toString().trim(),
+                    textInput.text.toString().trim()
+                )
+                refresh()
+            }
+            .show()
+    }
+
+    private inner class EntryAdapter(
+        private val items: List<TelegramEntry>,
+        private val grid: Boolean,
+        private val onClick: (TelegramEntry) -> Unit,
+        private val onLongClick: (TelegramEntry) -> Unit
+    ) : RecyclerView.Adapter<EntryAdapter.Holder>() {
+
+        inner class Holder(val root: LinearLayout, val image: ImageView, val label: TextView) :
+            RecyclerView.ViewHolder(root)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+            val ctx = parent.context
+            val root = LinearLayout(ctx).apply {
+                orientation = if (grid) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+                setPadding(8, 8, 8, 8)
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val image = ImageView(ctx).apply {
+                layoutParams = if (grid) {
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 260)
+                } else {
+                    LinearLayout.LayoutParams(180, 180)
+                }
+                scaleType = ImageView.ScaleType.CENTER_CROP
+            }
+            val label = TextView(ctx).apply {
+                maxLines = if (grid) 2 else 3
+                textSize = 12f
+                setPadding(8, 4, 8, 4)
+            }
+            root.addView(image)
+            root.addView(label)
+            return Holder(root, image, label)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: Holder, position: Int) {
+            val entry = items[position]
+            val ctx = holder.root.context
+            val preview = TelegramIndex.previewFile(ctx, entry)
+            if (preview != null) {
+                holder.image.setImageBitmap(BitmapFactory.decodeFile(preview.absolutePath))
+            } else {
+                holder.image.setImageResource(
+                    when {
+                        entry.isVideo -> R.drawable.ic_video
+                        entry.isAudio -> R.drawable.ic_music
+                        else -> R.drawable.ic_image
+                    }
+                )
+            }
+            val extra = listOf(entry.tags, entry.userText)
+                .filter { it.isNotBlank() }.joinToString(" · ")
+            holder.label.text = if (extra.isEmpty()) entry.name else "${entry.name}\n$extra"
+            holder.root.setOnClickListener { onClick(entry) }
+            holder.root.setOnLongClickListener {
+                onLongClick(entry)
+                true
+            }
+        }
+    }
+}
+
+class TelegramSettingsActivity : AppCompatActivity() {
+
+    private lateinit var status: TextView
+    private lateinit var apiId: EditText
+    private lateinit var apiHash: EditText
+    private lateinit var phone: EditText
+    private lateinit var code: EditText
+    private lateinit var password2fa: EditText
+    private lateinit var destination: TextView
+    private lateinit var botToken: EditText
+    private lateinit var botChat: EditText
+    private lateinit var topic: EditText
+    private lateinit var encryptionPassword: EditText
+    private lateinit var encryptCheck: CheckBox
+
+    private val exportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri -> if (uri != null) askBackupPassword { pass -> doExport(uri, pass) } }
+
+    private val importLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) askBackupPassword { pass -> doImport(uri, pass) } }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        title = "Ajustes de Telegram"
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 40)
+        }
+        fun field(hint: String, value: String, password: Boolean = false): EditText {
+            val edit = EditText(this).apply {
+                this.hint = hint
+                setText(value)
+                if (password) inputType =
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            root.addView(edit)
+            return edit
+        }
+        fun button(label: String, action: () -> Unit): Button {
+            val btn = Button(this).apply {
+                text = label
+                setOnClickListener { action() }
+            }
+            root.addView(btn)
+            return btn
+        }
+        fun header(text: String) {
+            root.addView(TextView(this).apply {
+                this.text = text
+                textSize = 17f
+                setPadding(0, 28, 0, 8)
+            })
+        }
+
+        status = TextView(this)
+        root.addView(status)
+
+        header("Cuenta de Telegram (TDLib)")
+        apiId = field("api_id", TelegramSettings.apiId(this))
+        apiHash = field("api_hash", TelegramSettings.apiHash(this), password = true)
+        phone = field("Teléfono con prefijo", TelegramSettings.phone(this))
+        button("Conectar") {
+            TelegramSettings.saveClient(
+                this, apiId.text.toString(), apiHash.text.toString(), phone.text.toString()
+            )
+            TdTelegram.closeClient()
+            TdTelegram.start(this)
+            toast("Conectando… si pide código, escríbelo abajo")
+            updateStatusDelayed()
+        }
+        code = field("Código recibido en Telegram", "")
+        button("Enviar código") {
+            TdTelegram.submitCode(code.text.toString().trim())
+            updateStatusDelayed()
+        }
+        password2fa = field("Contraseña de verificación en dos pasos", "", password = true)
+        button("Enviar contraseña 2FA") {
+            TdTelegram.submitPassword(password2fa.text.toString())
+            updateStatusDelayed()
+        }
+
+        header("Destino de subida")
+        destination = TextView(this)
+        root.addView(destination)
+        button("Elegir destino (50 últimos)") { chooseDestination(recentOnly = true) }
+        button("Ver todos los chats") { chooseDestination(recentOnly = false) }
+
+        header("Bot de respaldo")
+        botToken = field("Token del bot", TelegramSettings.botToken(this), password = true)
+        botChat = field("Chat del bot", TelegramSettings.botChatId(this))
+        topic = field("Tema (opcional)", TelegramSettings.topicId(this)?.toString() ?: "")
+        button("Guardar bot") {
+            TelegramSettings.saveBot(
+                this, botToken.text.toString(), botChat.text.toString(), topic.text.toString()
+            )
+            toast("Bot guardado")
+        }
+
+        header("Cifrado WDF1 (como wdFotos)")
+        encryptionPassword = field(
+            "Contraseña de cifrado", TelegramSettings.encryptionPassword(this), password = true
+        )
+        encryptCheck = CheckBox(this).apply {
+            text = "Subir cifrado con nombres opacos .bin y sin texto"
+            isChecked = TelegramSettings.encryptByDefault(this@TelegramSettingsActivity)
+        }
+        root.addView(encryptCheck)
+        button("Guardar cifrado") {
+            TelegramSettings.saveEncryptionPassword(this, encryptionPassword.text.toString())
+            TelegramSettings.saveEncryptByDefault(this, encryptCheck.isChecked)
+            toast("Cifrado guardado")
+        }
+
+        header("Copia .wdfotos (compatible con wdFotos)")
+        button("Exportar copia completa cifrada") {
+            exportLauncher.launch("copia.wdfotos")
+        }
+        button("Importar copia completa cifrada") {
+            importLauncher.launch(arrayOf("*/*"))
+        }
+        button("Reconstruir índice desde el historial") {
+            toast("Reconstruyendo…")
+            Thread {
+                try {
+                    val count = TelegramService.rebuildFromHistory(this)
+                    runOnUiThread { toast("Índice reconstruido: $count entradas"); updateStatus() }
+                } catch (e: Exception) {
+                    runOnUiThread { toast("Error: ${e.message}") }
+                }
+            }.start()
+        }
+
+        setContentView(ScrollView(this).apply { addView(root) })
+        if (TelegramSettings.clientConfigured(this)) TdTelegram.start(this)
+        updateStatus()
+    }
+
+    private fun toast(message: String) =
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+
+    private fun updateStatusDelayed() {
+        Thread {
+            Thread.sleep(2500)
+            runOnUiThread { updateStatus() }
+        }.start()
+    }
+
+    private fun updateStatus() {
+        val entries = TelegramIndex.load(this)
+        val previews = TelegramIndex.countLocalPreviews(this)
+        status.text = "Estado: ${TdTelegram.authState} · Índice: ${entries.size} entradas · " +
+            "Previews en el dispositivo: $previews" +
+            if (TelegramIndex.lastError.isNotEmpty()) {
+                "\nÚltimo error: ${TelegramIndex.lastError}"
+            } else {
+                ""
+            }
+        val title = TelegramSettings.targetChatTitle(this)
+        destination.text = if (title.isNotEmpty()) {
+            "Destino: $title"
+        } else {
+            "Destino: Mensajes guardados"
+        }
+    }
+
+    private fun chooseDestination(recentOnly: Boolean) {
+        toast("Cargando chats…")
+        Thread {
+            try {
+                if (!TdTelegram.ensureAuthorized(this)) {
+                    throw Exception("Sesión no iniciada: conecta primero tu cuenta")
+                }
+                val chats = TdTelegram.listChats(if (recentOnly) 50 else 500)
+                runOnUiThread {
+                    val search = EditText(this).apply { hint = "Buscar chat" }
+                    val names = chats.map { it.title }.toTypedArray()
+                    val dialog = MaterialAlertDialogBuilder(this)
+                        .setTitle(
+                            if (recentOnly) {
+                                "50 últimos canales, grupos y usuarios utilizados"
+                            } else {
+                                "Todos los chats"
+                            }
+                        )
+                        .setView(search)
+                        .setItems(names) { _, which ->
+                            val chat = chats[which]
+                            TelegramSettings.saveTarget(this, chat.id, chat.title)
+                            toast("Destino: ${chat.title}")
+                            updateStatus()
+                        }
+                        .setNegativeButton("Cancelar", null)
+                        .show()
+                    search.doAfterTextChanged { text ->
+                        val q = text?.toString()?.lowercase() ?: ""
+                        val filtered = chats.filter { it.title.lowercase().contains(q) }
+                        dialog.listView?.adapter = android.widget.ArrayAdapter(
+                            this, android.R.layout.simple_list_item_1,
+                            filtered.map { it.title }
+                        )
+                        dialog.listView?.setOnItemClickListener { _, _, which, _ ->
+                            val chat = filtered[which]
+                            TelegramSettings.saveTarget(this, chat.id, chat.title)
+                            toast("Destino: ${chat.title}")
+                            updateStatus()
+                            dialog.dismiss()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Error: ${e.message}") }
+            }
+        }.start()
+    }
+
+    private fun askBackupPassword(action: (String) -> Unit) {
+        val input = EditText(this).apply {
+            hint = "Contraseña de la copia .wdfotos"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Copia .wdfotos")
+            .setView(input)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Continuar") { _, _ -> action(input.text.toString()) }
+            .show()
+    }
+
+    private fun doExport(uri: Uri, password: String) {
+        Thread {
+            try {
+                val bytes = WdFotosBackup.exportBytes(this, password)
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw Exception("No se pudo escribir el archivo")
+                runOnUiThread { toast("Copia exportada") }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Error al exportar: ${e.message}") }
+            }
+        }.start()
+    }
+
+    private fun doImport(uri: Uri, password: String) {
+        Thread {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw Exception("No se pudo leer el archivo")
+                WdFotosBackup.importBytes(this, bytes, password)
+                runOnUiThread {
+                    // Solo se rellena lo de Telegram; los ajustes de
+                    // ytdltel no se tocan.
+                    apiId.setText(TelegramSettings.apiId(this))
+                    apiHash.setText(TelegramSettings.apiHash(this))
+                    phone.setText(TelegramSettings.phone(this))
+                    botToken.setText(TelegramSettings.botToken(this))
+                    botChat.setText(TelegramSettings.botChatId(this))
+                    encryptionPassword.setText(TelegramSettings.encryptionPassword(this))
+                    encryptCheck.isChecked = TelegramSettings.encryptByDefault(this)
+                    toast("Copia importada: Telegram rellenado")
+                    updateStatus()
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Error al importar: ${e.message}") }
+            }
+        }.start()
+    }
+}

@@ -26,6 +26,7 @@ object NavbarUtil {
         "Home" to R.id.homeFragment,
         "History" to R.id.historyFragment,
         "Queue" to R.id.downloadQueueMainFragment,
+        "Telegram" to R.id.telegramFragment,
         "Terminal" to R.id.terminalActivity,
         "More" to R.id.moreFragment
     )
@@ -81,7 +82,7 @@ object NavbarUtil {
 
     private fun getNavBarPrefs(): List<String> {
         return settings
-            .getString("navigation_bar", "0,1,3,2,-4")!!
+            .getString("navigation_bar", "0,1,3,5,2,-4")!!
             .split(",")
     }
 
