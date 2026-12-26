@@ -709,6 +709,73 @@ object TelegramService {
         return confirmed
     }
 
+
+    data class BatchDeleteResult(
+        val deleted: Int,
+        val failedNames: List<String>
+    )
+
+    // Borrado múltiple: por cada seleccionado borra en Telegram todos
+    // sus trozos, su preview y el mensaje original; solo si Telegram
+    // confirma se quita del índice local y su ficha completa de
+    // wdcat (ruta a los trozos y portadas embebidas incluidas). Si
+    // uno falla, ese queda en índice y wdcat y los demás sí se
+    // borran. wdcat.bin se actualiza y resube una sola vez al final
+    // del lote, no una por archivo.
+    fun deleteEntries(
+        context: Context, entries: List<TelegramEntry>
+    ): BatchDeleteResult {
+        val deletedKeys = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+        for (entry in entries) {
+            val chatId = entry.chatId ?: TelegramSettings.botChatId(context)
+                .toLongOrNull() ?: 0L
+            val ids = (entry.parts.map { it.messageId } +
+                listOfNotNull(entry.originalMessageId, entry.previewMessageId))
+                .filter { it != 0L }.distinct()
+            val fromBot = entry.viaClient == false ||
+                (entry.viaClient == null && entry.chatTitle == null)
+            val confirmed = ids.isEmpty() || (chatId != 0L &&
+                deleteMessageIds(context, chatId, ids, fromBot))
+            if (confirmed) {
+                TelegramIndex.remove(context, entry.key)
+                deletedKeys.add(entry.key)
+            } else {
+                failed.add(entry.name)
+                TelegramIndex.recordError(
+                    "No se pudo borrar «${entry.name}» de Telegram; " +
+                        "queda en el índice y en wdcat"
+                )
+            }
+        }
+        if (deletedKeys.isNotEmpty()) {
+            try {
+                val client = useClient(context)
+                if (client || TelegramSettings.botConfigured(context)) {
+                    val now = iso(System.currentTimeMillis() / 1000)
+                    syncWdcat(context, client) { catalog ->
+                        var updated = catalog
+                        for (key in deletedKeys) updated = updated.remove(key, now)
+                        updated
+                    }
+                } else {
+                    deletedKeys.forEach {
+                        TelegramSettings.addPendingWdcatDelete(context, it)
+                    }
+                }
+            } catch (e: Exception) {
+                deletedKeys.forEach {
+                    TelegramSettings.addPendingWdcatDelete(context, it)
+                }
+                TelegramIndex.recordError(
+                    "Fichas wdcat del borrado múltiple no retiradas " +
+                        "todavía: ${e.message}"
+                )
+            }
+        }
+        return BatchDeleteResult(deletedKeys.size, failed)
+    }
+
     fun testBot(context: Context): String {
         val token = TelegramSettings.botToken(context)
         val url = URL("https://api.telegram.org/bot$token/getMe")

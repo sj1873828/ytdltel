@@ -159,6 +159,14 @@ class TelegramFragment : Fragment() {
     private lateinit var emptyText: TextView
     private var shown: List<TelegramEntry> = emptyList()
     private var lastWdcatSync = 0L
+    // Multiselección para borrar varios a la vez (vídeos, audios o
+    // archivos): tocar marca/desmarca, con contador y confirmación.
+    private var selectionMode = false
+    private val selectedKeys = mutableSetOf<String>()
+    private lateinit var selectButton: Button
+    private lateinit var deleteSelectedButton: Button
+    private lateinit var cancelSelectionButton: Button
+    private lateinit var selectionCount: TextView
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
@@ -207,6 +215,42 @@ class TelegramFragment : Fragment() {
                 chips.addView(chip)
             }
         root.addView(chips)
+
+        val selectionRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        selectButton = Button(ctx).apply {
+            text = "Seleccionar"
+            setOnClickListener {
+                selectionMode = true
+                selectedKeys.clear()
+                refresh()
+            }
+        }
+        selectionCount = TextView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            setPadding(16, 0, 8, 0)
+        }
+        deleteSelectedButton = Button(ctx).apply {
+            text = "Borrar seleccionados"
+            setOnClickListener { confirmDeleteSelected() }
+        }
+        cancelSelectionButton = Button(ctx).apply {
+            text = "Cancelar"
+            setOnClickListener {
+                selectionMode = false
+                selectedKeys.clear()
+                refresh()
+            }
+        }
+        selectionRow.addView(selectButton)
+        selectionRow.addView(selectionCount)
+        selectionRow.addView(deleteSelectedButton)
+        selectionRow.addView(cancelSelectionButton)
+        root.addView(selectionRow)
 
         emptyText = TextView(ctx).apply {
             text = "Sin archivos de Telegram todavía. Sube uno desde Descargas o " +
@@ -267,14 +311,33 @@ class TelegramFragment : Fragment() {
             typeOk && queryOk
         }
         emptyText.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
+        if (::selectButton.isInitialized) {
+            selectButton.visibility = if (selectionMode) View.GONE else View.VISIBLE
+            selectionCount.visibility = if (selectionMode) View.VISIBLE else View.GONE
+            deleteSelectedButton.visibility =
+                if (selectionMode) View.VISIBLE else View.GONE
+            cancelSelectionButton.visibility =
+                if (selectionMode) View.VISIBLE else View.GONE
+            selectionCount.text = "${selectedKeys.size} seleccionados"
+            deleteSelectedButton.isEnabled = selectedKeys.isNotEmpty()
+        }
         recycler.layoutManager = if (gridMode) {
             GridLayoutManager(ctx, 3)
         } else {
             LinearLayoutManager(ctx)
         }
-        recycler.adapter = EntryAdapter(shown, gridMode,
-            onClick = { openEntry(it) },
-            onLongClick = { entryOptions(it) })
+        recycler.adapter = EntryAdapter(shown, gridMode, selectionMode, selectedKeys,
+            onClick = { entry ->
+                if (selectionMode) {
+                    if (!selectedKeys.remove(entry.key)) selectedKeys.add(entry.key)
+                    refresh()
+                } else {
+                    openEntry(entry)
+                }
+            },
+            onLongClick = { entry ->
+                if (!selectionMode) entryOptions(entry)
+            })
     }
 
     private fun openEntry(entry: TelegramEntry) {
@@ -310,6 +373,50 @@ class TelegramFragment : Fragment() {
                 }
             }
         }.start()
+    }
+
+    private fun confirmDeleteSelected() {
+        val activity = requireActivity()
+        val entries = TelegramIndex.load(activity)
+            .filter { it.key in selectedKeys }
+        if (entries.isEmpty()) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("Borrar ${entries.size} de Telegram")
+            .setMessage(
+                "Se borran de Telegram todos los trozos y la imagen " +
+                    "preview de los ${entries.size} seleccionados, y sus " +
+                    "fichas completas de wdcat.bin (título, portadas y " +
+                    "ruta a los trozos). No se puede deshacer."
+            )
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Borrar") { _, _ ->
+                Toast.makeText(
+                    activity, "Borrando ${entries.size}…", Toast.LENGTH_SHORT
+                ).show()
+                Thread {
+                    val result = try {
+                        TelegramService.deleteEntries(activity, entries)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    activity.runOnUiThread {
+                        selectionMode = false
+                        selectedKeys.clear()
+                        val msg = when {
+                            result == null ->
+                                "Error al borrar; no se ha confirmado ninguno"
+                            result.failedNames.isEmpty() ->
+                                "Borrados ${result.deleted} de Telegram y de wdcat"
+                            else ->
+                                "Borrados ${result.deleted}; no se pudieron " +
+                                    "borrar: ${result.failedNames.joinToString(", ")}"
+                        }
+                        Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                        refresh()
+                    }
+                }.start()
+            }
+            .show()
     }
 
     // Pulsación larga: reproducir, descargar, compartir, etiquetas y
@@ -412,6 +519,8 @@ class TelegramFragment : Fragment() {
     private inner class EntryAdapter(
         private val items: List<TelegramEntry>,
         private val grid: Boolean,
+        private val selecting: Boolean,
+        private val selected: Set<String>,
         private val onClick: (TelegramEntry) -> Unit,
         private val onLongClick: (TelegramEntry) -> Unit
     ) : RecyclerView.Adapter<EntryAdapter.Holder>() {
@@ -465,7 +574,14 @@ class TelegramFragment : Fragment() {
                 if (entry.isStreamable) "streaming" else "",
                 entry.tags, entry.userText
             ).filter { it.isNotBlank() }.joinToString(" · ")
-            holder.label.text = if (extra.isEmpty()) entry.name else "${entry.name}\n$extra"
+            val mark = if (selecting) {
+                if (entry.key in selected) "☑ " else "☐ "
+            } else {
+                ""
+            }
+            holder.root.alpha = if (selecting && entry.key !in selected) 0.55f else 1f
+            holder.label.text = mark +
+                if (extra.isEmpty()) entry.name else "${entry.name}\n$extra"
             holder.root.setOnClickListener { onClick(entry) }
             holder.root.setOnLongClickListener {
                 onLongClick(entry)

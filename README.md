@@ -344,6 +344,16 @@ Autor: Ángel.
   portadas. Si actualizar wdcat.bin falla tras una subida, el
   archivo subido no se pierde: se avisa en pantalla y se reintenta
   al conectar o en la siguiente subida.
+- **Multiselección para borrar**: en la pestaña Telegram, botón
+  «Seleccionar», tocar varias fichas (vídeos, audios o archivos) con
+  contador, «Borrar seleccionados» con confirmación o «Cancelar».
+  Por cada seleccionado se borran en Telegram todos sus trozos, su
+  imagen preview y el mensaje original, y su ficha completa de
+  wdcat (ruta a los trozos y portadas embebidas incluidas);
+  wdcat.bin se actualiza y resube una sola vez al terminar el lote.
+  Al final se informa de cuántos se borraron; si alguno falla, ese
+  queda en el índice y en wdcat y los demás sí se borran, sin fichas
+  ni trozos huérfanos conocidos.
 - Es la única excepción a «el JSON de metadatos nunca se sube a
   Telegram»: solo viaja este catálogo, cifrado entero; en el canal
   se ve un `wdcat.bin` más, sin títulos ni imágenes legibles.
