@@ -136,16 +136,24 @@ data class TelegramEntry(
     val format: String? = null,
     val streaming: Boolean = false
 ) {
+    // En streaming sin descargar entero: WDF2 cifrado por bloques de
+    // 1 MiB, o en claro por rangos de 1 MiB de TDLib. El WDF1 antiguo
+    // no, porque es un solo bloque GCM.
     val isStreamable: Boolean
-        get() = encrypted && (format == "WDF2" || streaming) &&
-            (isVideo || isAudio)
+        get() = (isVideo || isAudio) &&
+            (!encrypted || format == "WDF2" || streaming)
 
     val isVideo: Boolean
         get() = (mimeType ?: "").startsWith("video/") ||
             name.lowercase().let {
                 it.endsWith(".mp4") || it.endsWith(".mov") || it.endsWith(".mkv") ||
                     it.endsWith(".webm") || it.endsWith(".avi") || it.endsWith(".m4v") ||
-                    it.endsWith(".3gp")
+                    it.endsWith(".3gp") || it.endsWith(".3g2") || it.endsWith(".ts") ||
+                    it.endsWith(".m2ts") || it.endsWith(".mts") || it.endsWith(".mpg") ||
+                    it.endsWith(".mpeg") || it.endsWith(".wmv") || it.endsWith(".flv") ||
+                    it.endsWith(".ogv") || it.endsWith(".f4v") || it.endsWith(".vob") ||
+                    it.endsWith(".asf") || it.endsWith(".rm") || it.endsWith(".rmvb") ||
+                    it.endsWith(".divx")
             }
 
     val isImage: Boolean
@@ -159,7 +167,10 @@ data class TelegramEntry(
         get() = (mimeType ?: "").startsWith("audio/") ||
             name.lowercase().let {
                 it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".opus") ||
-                    it.endsWith(".ogg") || it.endsWith(".wav") || it.endsWith(".flac")
+                    it.endsWith(".ogg") || it.endsWith(".oga") || it.endsWith(".wav") ||
+                    it.endsWith(".flac") || it.endsWith(".aac") || it.endsWith(".mka") ||
+                    it.endsWith(".wma") || it.endsWith(".aif") || it.endsWith(".aiff") ||
+                    it.endsWith(".amr") || it.endsWith(".awb")
             }
 
     val fingerprint: String get() = "$name|$date|$size"

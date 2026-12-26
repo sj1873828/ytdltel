@@ -263,3 +263,23 @@ Autor: Ángel.
 
 - Nombre visible «ytdltel», icono azul e identificador propio para instalarse junto a YTDLnis sin sustituirla.
 - La pestaña Telegram sustituye a Terminal en la navegación principal, a la derecha de Cola; Terminal sigue accesible desde Más.
+
+### 1.9.2.4
+
+- Streaming de vídeo y audio de Telegram también sin cifrar: si la
+  subida va en claro, la pestaña Telegram lo reproduce pidiendo a
+  TDLib rangos de 1 MiB, con seek y sin descargar el archivo entero,
+  igual que el WDF2 cifrado troceado en bloques de 1 MiB. Antes, sin
+  cifrar, al abrirlo se descargaba completo.
+- Detección de vídeo/audio por extensión ampliada (ts, m2ts, mts,
+  mpg, mpeg, wmv, flv, ogv, f4v, vob, asf, rm, rmvb, divx, 3g2 y
+  audio oga, mka, wma, aif, aiff, amr, awb) y, si la extensión no
+  dice nada, manda el tipo de descarga: esos vídeos ya no caen en
+  WDF1 entero al subir cifrados, van troceados en WDF2.
+- La cabecera del archivo manda al reproducir (WDF2, claro o WDF1
+  antiguo) aunque el índice dijera otra cosa, y el índice se corrige.
+  Los vídeos antiguos en WDF1 siguen descargándose completos; para
+  verlos en streaming hay que volver a subirlos.
+- Nombre de la APK generada según la versión (ytdltel-1.9.2.4-…).
+
+Autor: Ángel.

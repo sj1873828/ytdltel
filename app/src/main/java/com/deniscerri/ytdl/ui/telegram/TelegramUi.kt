@@ -56,14 +56,18 @@ import java.io.File
 // búsqueda por nombre original y etiquetas locales, y ajustes completos
 // con exportar/importar la copia .wdfotos. Las etiquetas y el texto del
 // usuario viven solo en el índice local, nunca en el pie de Telegram.
-// El vídeo/audio cifrado WDF2 se reproduce en streaming con Media3 sin
-// descargar el archivo entero; el WDF1 antiguo se descarga completo
-// como hasta ahora, y descargar/compartir/borrar siguen igual.
+// El vídeo/audio se reproduce en streaming con Media3 sin descargar
+// el archivo entero: cifrado WDF2 descifrando bloques de 1 MiB, o en
+// claro pidiendo rangos de 1 MiB a TDLib. El WDF1 antiguo se descarga
+// completo como hasta ahora, y descargar/compartir/borrar siguen igual.
 object TelegramActions {
 
     fun mimeFor(file: File, type: DownloadType?): String? {
         val ext = file.extension.lowercase()
-        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        // Si la extensión no dice nada, manda el tipo de descarga: así
+        // un vídeo con extensión rara sigue subiendo troceado en WDF2.
+        if (mapped != null && mapped != "application/octet-stream") return mapped
         return when (type) {
             DownloadType.video -> "video/mp4"
             DownloadType.audio -> "audio/mpeg"
@@ -248,10 +252,10 @@ class TelegramFragment : Fragment() {
     }
 
     private fun openEntry(entry: TelegramEntry) {
-        // Vídeo/audio cifrado: reproductor en streaming si es WDF2
-        // (detectado por el índice o por la cabecera); si resulta ser
-        // WDF1 antiguo, el reproductor descarga completo como antes.
-        if (entry.encrypted && (entry.isVideo || entry.isAudio)) {
+        // Vídeo/audio: reproductor en streaming por bloques/rangos de
+        // 1 MiB, cifrado WDF2 o en claro (la cabecera manda); si
+        // resulta ser WDF1 antiguo, descarga completo como antes.
+        if (entry.isVideo || entry.isAudio) {
             val intent = Intent(requireContext(), TelegramPlayerActivity::class.java)
             intent.putExtra(TelegramPlayerActivity.EXTRA_ENTRY_KEY, entry.key)
             startActivity(intent)
@@ -536,7 +540,7 @@ class TelegramSettingsActivity : AppCompatActivity() {
             toast("Bot guardado")
         }
 
-        header("Cifrado como wdFotos (WDF2 vídeo/audio, WDF1 resto)")
+        header("Cifrado como wdFotos (WDF2 vídeo/audio en bloques de 1 MiB, WDF1 resto)")
         encryptionPassword = field(
             "Contraseña de cifrado", TelegramSettings.encryptionPassword(this), password = true
         )
@@ -705,11 +709,11 @@ class TelegramSettingsActivity : AppCompatActivity() {
     }
 }
 
-// Reproductor Media3 para el vídeo/audio WDF2 de Telegram: reproduce
-// en streaming descifrando bloques de 1 MB bajo demanda, con seek,
-// sin descargar el archivo entero. Si la cabecera resulta ser WDF1
-// (archivo antiguo) o el streaming falla, ofrece la descarga completa
-// de siempre.
+// Reproductor Media3 para el vídeo/audio de Telegram: reproduce en
+// streaming por bloques de 1 MiB bajo demanda (descifrando si es
+// WDF2, por rangos de TDLib si va en claro), con seek, sin descargar
+// el archivo entero. Si la cabecera resulta ser WDF1 (archivo
+// antiguo) o el streaming falla, ofrece la descarga completa.
 class TelegramPlayerActivity : AppCompatActivity() {
 
     private var player: ExoPlayer? = null
@@ -741,7 +745,7 @@ class TelegramPlayerActivity : AppCompatActivity() {
         }
         root.addView(playerView)
         status = TextView(this).apply {
-            text = "Preparando streaming cifrado…"
+            text = "Preparando streaming…"
             setPadding(32, 32, 32, 32)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -765,7 +769,7 @@ class TelegramPlayerActivity : AppCompatActivity() {
 
         Thread {
             try {
-                val reader = TelegramService.openWdf2Stream(this, current)
+                val reader = TelegramService.openTelegramStream(this, current)
                 runOnUiThread { startPlayer(playerView, current, reader) }
             } catch (e: Wdf2StreamReader.NotWdf2Exception) {
                 // WDF1 antiguo: descarga completa como hasta ahora.
@@ -783,7 +787,8 @@ class TelegramPlayerActivity : AppCompatActivity() {
     }
 
     private fun startPlayer(
-        playerView: PlayerView, entry: TelegramEntry, reader: Wdf2StreamReader
+        playerView: PlayerView, entry: TelegramEntry,
+        reader: com.deniscerri.ytdl.telegram.TelegramStreamReader
     ) {
         val exoPlayer = ExoPlayer.Builder(this).build()
         player = exoPlayer

@@ -7,77 +7,33 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import java.io.IOException
 
-// Lectura en streaming de un vídeo/audio WDF2 guardado en Telegram,
-// sin descargar el archivo entero: a TDLib se le piden solo los rangos
-// cifrados de los bloques de 1 MB que el reproductor necesita
-// (downloadFile con offset/limit), cada bloque se descifra bajo
-// demanda y se guarda en una caché pequeña. TDLib mantiene una sola
-// ventana contigua de descarga por archivo: al buscar (seek) fuera de
-// la ventana se reapunta a ese punto y lo anterior puede liberarse,
-// por eso la caché de bloques descifrados ayuda al volver atrás.
-class Wdf2StreamReader(
+// Lectura en streaming de un vídeo/audio guardado en Telegram, sin
+// descargar el archivo entero: a TDLib se le piden solo los rangos de
+// los bloques de 1 MiB que el reproductor necesita (downloadFile con
+// offset/limit). Si el archivo va cifrado en WDF2 cada bloque se
+// descifra bajo demanda; si va en claro se lee el rango tal cual. En
+// ambos casos hay seek y una caché pequeña de bloques. TDLib mantiene
+// una sola ventana contigua de descarga por archivo: al buscar fuera
+// de la ventana se reapunta a ese punto y lo anterior puede
+// liberarse, por eso la caché ayuda al volver atrás.
+interface TelegramStreamReader {
+    val plainSize: Long
+    val chunkSize: Int
+    fun plainChunk(index: Long): ByteArray
+}
+
+// Ventana de descarga de TDLib para un archivo: apunta con unos
+// bloques de adelanto y espera a que lo descargado cubra el rango
+// pedido para leerlo del disco local.
+private class TelegramRangeDownloader(
     private val fileId: Int,
-    private val cipherFileSize: Long,
-    password: String
+    private val fileSize: Long
 ) {
-    // Ventana apuntada en TDLib: [windowStart, windowEnd).
     private var windowStart = -1L
     private var windowEnd = -1L
     private var completedLocally = false
 
-    // Caché pequeña de bloques ya descifrados (8 MB como máximo).
-    private val cache = object : LinkedHashMap<Long, ByteArray>(16, 0.75f, true) {
-        override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<Long, ByteArray>
-        ): Boolean = size > 8
-    }
-    private val lock = Any()
-
-    // Cabecera leída con un rango de 44 bytes (la ventana se apunta
-    // con margen para que los primeros bloques ya vengan de camino).
-    val header: Wdf2HeaderHolder = run {
-        val head = downloadCipherRange(0, WdfCrypto.WDF2_HEADER_SIZE)
-        if (!WdfCrypto.isWdf2(head)) {
-            throw NotWdf2Exception(
-                "El archivo no es WDF2 (cabecera no reconocida); " +
-                    "se descarga completo como hasta ahora."
-            )
-        }
-        Wdf2HeaderHolder(WdfCrypto.parseWdf2Header(head, cipherFileSize), password)
-    }
-
-    val plainSize: Long get() = header.header.plainSize
-
-    class NotWdf2Exception(message: String) : Exception(message)
-
-    // Descifrador con clave derivada una vez; envuelto para que la
-    // cabecera se lea antes de derivar la clave.
-    class Wdf2HeaderHolder(
-        val header: WdfCrypto.Wdf2Header,
-        password: String
-    ) {
-        val decryptor = WdfCrypto.Wdf2Decryptor(header, password)
-    }
-
-    fun plainChunk(index: Long): ByteArray {
-        synchronized(cache) { cache[index]?.let { return it } }
-        // Un solo rango en vuelo: dos lecturas del extractor no deben
-        // pelearse por la única ventana de TDLib.
-        synchronized(lock) {
-            synchronized(cache) { cache[index]?.let { return it } }
-            val offset = header.header.cipherChunkOffset(index)
-            val length = header.header.cipherChunkLength(index)
-            val cipherBytes = downloadCipherRange(offset, length)
-            val plain = header.decryptor.decryptChunk(index, cipherBytes)
-            synchronized(cache) { cache[index] = plain }
-            return plain
-        }
-    }
-
-    // Pide a TDLib el rango cifrado [offset, offset+length) apuntando
-    // la ventana con unos bloques de adelanto, y espera a que la
-    // ventana descargada cubra el rango para leerlo del disco local.
-    private fun downloadCipherRange(offset: Long, length: Int): ByteArray {
+    fun downloadRange(offset: Long, length: Int): ByteArray {
         val neededEnd = offset + length
         val deadline = System.currentTimeMillis() + RANGE_TIMEOUT_MS
         var lastRequest = 0L
@@ -98,7 +54,7 @@ class Wdf2StreamReader(
             }
             if (System.currentTimeMillis() > deadline) {
                 throw IOException(
-                    "Telegram: el rango cifrado $offset..$neededEnd no " +
+                    "Telegram: el rango $offset..$neededEnd no " +
                         "llegó en ${RANGE_TIMEOUT_MS / 1000} s"
                 )
             }
@@ -110,9 +66,9 @@ class Wdf2StreamReader(
             ) {
                 // Adelanto: la ventana sigue descargando unos bloques
                 // por delante mientras se reproduce el actual.
-                val limit = if (cipherFileSize > offset) {
+                val limit = if (fileSize > offset) {
                     minOf(
-                        cipherFileSize - offset,
+                        fileSize - offset,
                         maxOf(length.toLong(), PREFETCH_BYTES)
                     )
                 } else {
@@ -133,17 +89,116 @@ class Wdf2StreamReader(
     }
 }
 
-// DataSource de Media3 sobre el lector WDF2: open/read/close con
-// posición en claro; ExoPlayer cierra y reabre en otra posición al
-// buscar, y cada lectura descifra solo el bloque que toca.
-class Wdf2DataSource(private val reader: Wdf2StreamReader) :
+// Caché pequeña de bloques ya leídos (8 MiB como máximo).
+private class ChunkCache {
+    private val cache = object : LinkedHashMap<Long, ByteArray>(16, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<Long, ByteArray>
+        ): Boolean = size > 8
+    }
+
+    fun get(index: Long): ByteArray? = synchronized(cache) { cache[index] }
+
+    fun put(index: Long, chunk: ByteArray) {
+        synchronized(cache) { cache[index] = chunk }
+    }
+}
+
+// Vídeo/audio cifrado WDF2: bloques independientes de 1 MiB con
+// AES-256-GCM, descifrados bajo demanda en cualquier orden.
+class Wdf2StreamReader(
+    fileId: Int,
+    private val cipherFileSize: Long,
+    password: String,
+    preloadedHead: ByteArray? = null
+) : TelegramStreamReader {
+    private val downloader = TelegramRangeDownloader(fileId, cipherFileSize)
+    private val cache = ChunkCache()
+    private val lock = Any()
+
+    // Cabecera de 44 bytes (la ventana se apunta con margen para que
+    // los primeros bloques ya vengan de camino).
+    val header: Wdf2HeaderHolder = run {
+        val head = preloadedHead
+            ?: downloader.downloadRange(0, WdfCrypto.WDF2_HEADER_SIZE)
+        if (!WdfCrypto.isWdf2(head)) {
+            throw NotWdf2Exception(
+                "El archivo no es WDF2 (cabecera no reconocida); " +
+                    "se descarga completo como hasta ahora."
+            )
+        }
+        Wdf2HeaderHolder(WdfCrypto.parseWdf2Header(head, cipherFileSize), password)
+    }
+
+    override val plainSize: Long get() = header.header.plainSize
+    override val chunkSize: Int get() = header.header.chunkSize
+
+    class NotWdf2Exception(message: String) : Exception(message)
+
+    // Descifrador con clave derivada una vez; envuelto para que la
+    // cabecera se lea antes de derivar la clave.
+    class Wdf2HeaderHolder(
+        val header: WdfCrypto.Wdf2Header,
+        password: String
+    ) {
+        val decryptor = WdfCrypto.Wdf2Decryptor(header, password)
+    }
+
+    override fun plainChunk(index: Long): ByteArray {
+        cache.get(index)?.let { return it }
+        // Un solo rango en vuelo: dos lecturas del extractor no deben
+        // pelearse por la única ventana de TDLib.
+        synchronized(lock) {
+            cache.get(index)?.let { return it }
+            val offset = header.header.cipherChunkOffset(index)
+            val length = header.header.cipherChunkLength(index)
+            val cipherBytes = downloader.downloadRange(offset, length)
+            val plain = header.decryptor.decryptChunk(index, cipherBytes)
+            cache.put(index, plain)
+            return plain
+        }
+    }
+}
+
+// Vídeo/audio en claro: se reproduce pidiendo a TDLib rangos de
+// 1 MiB, sin descargar el archivo entero y con seek.
+class PlainTelegramStreamReader(
+    fileId: Int,
+    override val plainSize: Long
+) : TelegramStreamReader {
+    private val downloader = TelegramRangeDownloader(fileId, plainSize)
+    private val cache = ChunkCache()
+    private val lock = Any()
+
+    override val chunkSize: Int get() = WdfCrypto.WDF2_CHUNK_SIZE
+
+    override fun plainChunk(index: Long): ByteArray {
+        cache.get(index)?.let { return it }
+        synchronized(lock) {
+            cache.get(index)?.let { return it }
+            val offset = index * chunkSize
+            require(offset in 0 until plainSize) {
+                "bloque fuera de rango: $index"
+            }
+            val length = minOf(chunkSize.toLong(), plainSize - offset).toInt()
+            val chunk = downloader.downloadRange(offset, length)
+            cache.put(index, chunk)
+            return chunk
+        }
+    }
+}
+
+// DataSource de Media3 sobre el lector por bloques: open/read/close
+// con posición en claro; ExoPlayer cierra y reabre en otra posición
+// al buscar, y cada lectura toca solo el bloque de 1 MiB que toca.
+class Wdf2DataSource(private val reader: TelegramStreamReader) :
     BaseDataSource(true) {
 
     private var uri: Uri? = null
     private var position = 0L
     private var remaining = 0L
 
-    class Factory(private val reader: Wdf2StreamReader) : DataSource.Factory {
+    class Factory(private val reader: TelegramStreamReader) : DataSource.Factory {
         override fun createDataSource(): DataSource = Wdf2DataSource(reader)
     }
 
@@ -166,14 +221,13 @@ class Wdf2DataSource(private val reader: Wdf2StreamReader) :
         if (remaining <= 0L || position >= reader.plainSize) {
             return C.RESULT_END_OF_INPUT
         }
-        val header = reader.header.header
-        val index = position / header.chunkSize
+        val index = position / reader.chunkSize
         val chunk = try {
             reader.plainChunk(index)
         } catch (e: Exception) {
-            throw IOException("Streaming WDF2: ${e.message}", e)
+            throw IOException("Streaming Telegram: ${e.message}", e)
         }
-        val within = (position - index * header.chunkSize).toInt()
+        val within = (position - index * reader.chunkSize).toInt()
         val count = minOf(
             length.toLong(),
             remaining,

@@ -35,8 +35,10 @@ data class TelegramUploadResult(
 // 2 GB) si la sesión está lista y, si no, Bot API (50 MB). Todo como
 // documento con nombre opaco <24 hex>.bin y sin texto en el pie, la
 // preview pequeña primero y el original después; cifrado por defecto
-// (WDF2 en vídeo y audio nuevos, para poder reproducirlos en
-// streaming; WDF1 en imágenes y previews, como hasta ahora) y
+// (WDF2 en vídeo y audio nuevos cifrados, troceados en bloques de
+// 1 MiB para poder reproducirlos en streaming; WDF1 en imágenes y
+// previews, como hasta ahora; vídeo/audio sin cifrar se reproduce
+// igual en streaming pidiendo a TDLib rangos de 1 MiB) y
 // registro en el índice local unido a chat+mensaje con su preview
 // interna y el formato/streaming marcados. Un fallo de preview nunca
 // aborta la subida.
@@ -44,8 +46,15 @@ object TelegramService {
 
     private const val MAX_BOT_BYTES = 50L * 1024 * 1024
     private val opaquePattern = Regex("^[0-9a-f]{24}\\.bin$")
-    private val videoExts = setOf("mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp")
-    private val audioExts = setOf("mp3", "m4a", "opus", "ogg", "wav", "flac", "aac")
+    private val videoExts = setOf(
+        "mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp", "3g2", "ts",
+        "m2ts", "mts", "mpg", "mpeg", "wmv", "flv", "ogv", "f4v", "vob",
+        "asf", "rm", "rmvb", "divx"
+    )
+    private val audioExts = setOf(
+        "mp3", "m4a", "opus", "ogg", "oga", "wav", "flac", "aac", "mka",
+        "wma", "aif", "aiff", "amr", "awb"
+    )
 
     private fun isVideoOrAudio(item: TgUploadFile): Boolean {
         val mime = item.mimeType ?: ""
@@ -154,10 +163,14 @@ object TelegramService {
                     previewSent = null
                 }
             }
-            // 2) Original como documento opaco, cifrado por trozos.
-            // Vídeo y audio nuevos van en WDF2 (bloques de 1 MB,
-            // streaming); el resto sigue en WDF1 como en wdFotos.
-            val useWdf2 = encrypt && isVideoOrAudio(item)
+            // 2) Original como documento opaco. Vídeo y audio nuevos
+            // cifrados van troceados en WDF2 (bloques de 1 MiB,
+            // streaming con seek); sin cifrar se suben en claro y se
+            // reproducen en streaming por rangos de 1 MiB de TDLib,
+            // sin descargar el archivo entero. El resto sigue en
+            // WDF1 como en wdFotos.
+            val media = isVideoOrAudio(item)
+            val useWdf2 = encrypt && media
             if (!item.file.isFile) throw Exception("archivo local no disponible")
             val input = item.file.inputStream()
             var copied = 0L
@@ -242,7 +255,7 @@ object TelegramService {
                         encrypt -> "WDF1"
                         else -> null
                     },
-                    streaming = useWdf2
+                    streaming = media
                 )
             )
             return true
@@ -619,18 +632,19 @@ object TelegramService {
         }
     }
 
-    // Prepara el streaming WDF2 de una entrada de vídeo/audio: localiza
-    // el archivo en Telegram, lee solo la cabecera (44 bytes) para
-    // confirmar el formato y devuelve el lector por rangos. Si la
-    // cabecera no es WDF2 lanza Wdf2StreamReader.NotWdf2Exception y el
-    // llamante descarga completo como hasta ahora (WDF1 antiguo).
-    fun openWdf2Stream(context: Context, entry: TelegramEntry): Wdf2StreamReader {
+    // Prepara el streaming de una entrada de vídeo/audio sin
+    // descargar el archivo entero: localiza el archivo en Telegram y
+    // lee solo la cabecera (44 bytes). Si es WDF2 devuelve el lector
+    // que descifra bloques de 1 MiB bajo demanda; si va en claro
+    // devuelve el lector que pide a TDLib rangos de 1 MiB; si es WDF1
+    // antiguo lanza Wdf2StreamReader.NotWdf2Exception y el llamante
+    // descarga completo como hasta ahora. La cabecera manda aunque el
+    // índice dijera otra cosa (entradas de wdFotos o antiguas).
+    fun openTelegramStream(
+        context: Context, entry: TelegramEntry
+    ): TelegramStreamReader {
         if (!useClient(context)) {
             throw Exception("Sesión de Telegram no iniciada: Ajustes → Telegram.")
-        }
-        val password = TelegramSettings.encryptionPassword(context)
-        if (password.isEmpty()) {
-            throw Exception("Archivo cifrado sin contraseña en Ajustes → Telegram.")
         }
         val messageId = entry.originalMessageId
             ?: throw Exception("La entrada no tiene mensaje de Telegram.")
@@ -638,14 +652,60 @@ object TelegramService {
         val chatId = entry.chatId ?: TelegramSettings.botChatId(context)
             .toLongOrNull() ?: 0L
         val ref = TdTelegram.messageFileRef(chatId, tdMessageId)
-        val reader = try {
-            Wdf2StreamReader(ref.fileId, ref.size, password)
-        } catch (e: Wdf2StreamReader.NotWdf2Exception) {
-            markFormat(context, entry, "WDF1")
-            throw e
+        if (ref.size <= 0) {
+            throw Exception("Telegram: no se conoce el tamaño del archivo.")
         }
-        markFormat(context, entry, "WDF2")
-        return reader
+        val headLength = minOf(
+            WdfCrypto.WDF2_HEADER_SIZE.toLong(), ref.size
+        ).toInt()
+        val head = TdTelegram.downloadFileRange(
+            ref.fileId, 0, headLength, timeoutMs = 60_000
+        )
+        return when {
+            WdfCrypto.isWdf2(head) -> {
+                val password = TelegramSettings.encryptionPassword(context)
+                if (password.isEmpty()) {
+                    throw Exception(
+                        "Archivo cifrado sin contraseña en Ajustes → Telegram."
+                    )
+                }
+                val reader = Wdf2StreamReader(ref.fileId, ref.size, password, head)
+                markFormat(context, entry, "WDF2")
+                reader
+            }
+            WdfCrypto.isWdf1(head) -> {
+                markFormat(context, entry, "WDF1")
+                throw Wdf2StreamReader.NotWdf2Exception(
+                    "El archivo es WDF1 (formato antiguo); " +
+                        "se descarga completo como hasta ahora."
+                )
+            }
+            else -> {
+                markPlainStreaming(context, entry)
+                PlainTelegramStreamReader(ref.fileId, ref.size)
+            }
+        }
+    }
+
+    // Marca una entrada en claro como reproducible en streaming por
+    // rangos de 1 MiB, corrigiendo el índice si venía de otro sitio.
+    private fun markPlainStreaming(context: Context, entry: TelegramEntry) {
+        try {
+            TelegramIndex.load(context)
+            val current = TelegramIndex.entries.firstOrNull { it.key == entry.key }
+                ?: return
+            if (current.encrypted || current.format != null ||
+                !current.streaming
+            ) {
+                TelegramIndex.upsert(
+                    context,
+                    current.copy(
+                        encrypted = false, format = null, streaming = true
+                    )
+                )
+            }
+        } catch (e: Exception) {
+        }
     }
 
     // Reconstruye índice y previews desde el historial del chat destino
