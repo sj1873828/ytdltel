@@ -73,7 +73,7 @@ import java.io.File
 fun pillButton(
     ctx: android.content.Context,
     label: String,
-    background: Int = Color.rgb(42, 171, 238),
+    bgColor: Int = Color.rgb(42, 171, 238),
     action: () -> Unit
 ): Button = Button(ctx).apply {
     text = label
@@ -85,7 +85,7 @@ fun pillButton(
     background = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = 999f
-        setColor(background)
+        setColor(bgColor)
     }
     layoutParams = LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.WRAP_CONTENT,
