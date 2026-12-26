@@ -394,6 +394,37 @@ Para que videotel u otra aplicación lo implemente igual:
   tocar una, reproduce desde los mensajes de `parts` en orden
   (streaming por rangos, descifrando cada trozo según su formato).
 
+### 1.9.2.8
+
+- **Botones ovalados en la sección Telegram**: barra inferior
+  (Subir, Seleccionar, Vista, Sincronizar), herramientas,
+  multiselección y botones de Ajustes de Telegram con forma de
+  píldora, buen contraste y el mismo comportamiento.
+- **Varios canales de destino guardados**: en Más → Ajustes de
+  Telegram → «Canales de destino» se añaden canales uno a uno
+  (primero, segundo, tercero… los que se deseen) desde la lista
+  de chats y quedan guardados en los ajustes. El primero es el
+  canal por defecto; tocando un canal guardado se puede usar
+  ahora, hacerlo primero o quitarlo de la lista (sin borrar nada
+  en Telegram). En la pestaña Telegram, el botón «Canal: …»
+  cambia entre los guardados al instante, y las subidas —desde
+  «Subir» y desde Descargas— van al canal activo. Cada canal es
+  independiente: su galería, su `wdcat.bin`, su sincronizar en
+  abierto, grupos, listas y borrado actúan sobre el canal
+  activo, sin mezclar fichas entre canales. El destino único
+  anterior pasa a ser el primer canal, conservando índice y
+  wdcat. La copia WebDAV del primer canal sigue siendo
+  `wdcat.bin`; la de los demás, `wdcat-<chatId>.bin`.
+- **Captura de preview en el segundo configurado**: si un vídeo
+  no tiene imagen oficial de previsualización ni portada
+  embebida, se toma una captura en el segundo predefinido en
+  Ajustes de Telegram → «Previsualización de vídeo» (por defecto
+  **30 segundos**, ya escrito y persistente) y eso será su
+  preview. Si el vídeo dura menos, la captura se hace en un
+  punto válido cercano al final/mitad. Aplica a «Descargar
+  previsualización», «Completar portadas» y a la portada al
+  subir.
+
 ### 1.9.2.7
 
 - **Tres modos de vista en la pestaña Telegram**, con selector

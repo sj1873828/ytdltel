@@ -333,7 +333,7 @@ object TelegramService {
             // no se pierde: aviso visible y reintento al conectar o
             // en la siguiente subida.
             try {
-                val covers = extractCovers(item)
+                val covers = extractCovers(context, item)
                 // Portada normal también en local, para el modo
                 // Tarjeta a todo el ancho sin descargar wdcat.
                 covers.second?.let { normal ->
@@ -492,7 +492,7 @@ object TelegramService {
     // Imagen representativa del archivo: fotograma o portada
     // embebida del vídeo, carátula embebida del audio, o la propia
     // imagen. Null si no se puede sacar (la ficha va sin portada).
-    private fun extractBitmap(item: TgUploadFile): Bitmap? {
+    private fun extractBitmap(context: Context, item: TgUploadFile): Bitmap? {
         val mime = item.mimeType ?: ""
         val ext = item.name.substringAfterLast('.', "").lowercase()
         return try {
@@ -519,11 +519,31 @@ object TelegramService {
                         val fromEmbedded = embedded?.let {
                             BitmapFactory.decodeByteArray(it, 0, it.size)
                         }
+                        // Sin portada oficial/embebida: captura
+                        // en el segundo configurado (30 por
+                        // defecto); si el vídeo dura menos, en un
+                        // punto válido cercano al final/mitad.
                         fromEmbedded ?: if (mime.startsWith("video/") ||
                             ext in videoExts
                         ) {
+                            val durationMs = retriever.extractMetadata(
+                                MediaMetadataRetriever
+                                    .METADATA_KEY_DURATION
+                            )?.toLongOrNull() ?: 0L
+                            val wantedMs =
+                                TelegramSettings.previewSecond(context) *
+                                    1000L
+                            val atMs = when {
+                                durationMs <= 0L -> wantedMs
+                                wantedMs < durationMs -> wantedMs
+                                durationMs > 2000L -> durationMs - 1000L
+                                else -> durationMs / 2
+                            }
                             retriever.getFrameAtTime(
-                                1_000_000L,
+                                atMs * 1000L,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                            ) ?: retriever.getFrameAtTime(
+                                (durationMs / 2) * 1000L,
                                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC
                             ) ?: retriever.getFrameAtTime(0)
                         } else {
@@ -560,8 +580,10 @@ object TelegramService {
     // Portadas para la ficha wdcat: pequeña (~320 px, galería) y
     // normal (~720 px, detalle), WebP en base64 dentro del catálogo
     // cifrado.
-    private fun extractCovers(item: TgUploadFile): Pair<String?, String?> {
-        val bitmap = extractBitmap(item) ?: return null to null
+    private fun extractCovers(
+        context: Context, item: TgUploadFile
+    ): Pair<String?, String?> {
+        val bitmap = extractBitmap(context, item) ?: return null to null
         return webpBase64(bitmap, 320, 70) to webpBase64(bitmap, 720, 80)
     }
 
@@ -570,7 +592,7 @@ object TelegramService {
     // no lleva preview.
     private fun makePreview(context: Context, item: TgUploadFile): ByteArray? {
         return try {
-            val bitmap = extractBitmap(item) ?: return null
+            val bitmap = extractBitmap(context, item) ?: return null
             val scaled = scaleToMaxSide(bitmap, 320)
             val out = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
@@ -703,17 +725,24 @@ object TelegramService {
         // en la siguiente sincronización, sin resucitar la ficha.
         try {
             val client = useClient(context)
-            if (client || TelegramSettings.botConfigured(context)) {
+            val active = TelegramSettings.targetChatId(context)
+            if ((client || TelegramSettings.botConfigured(context)) &&
+                (chatId == active || chatId == 0L)
+            ) {
                 syncWdcat(context, client) { catalog ->
                     catalog.remove(
                         entry.key, iso(System.currentTimeMillis() / 1000)
                     )
                 }
             } else {
-                TelegramSettings.addPendingWdcatDelete(context, entry.key)
+                TelegramSettings.addPendingWdcatDelete(
+                    context, entry.key, chatId
+                )
             }
         } catch (e: Exception) {
-            TelegramSettings.addPendingWdcatDelete(context, entry.key)
+            TelegramSettings.addPendingWdcatDelete(
+                context, entry.key, chatId
+            )
             TelegramIndex.recordError(
                 "Ficha wdcat de «${entry.name}» no retirada todavía: ${e.message}"
             )
@@ -737,7 +766,8 @@ object TelegramService {
     fun deleteEntries(
         context: Context, entries: List<TelegramEntry>
     ): BatchDeleteResult {
-        val deletedKeys = mutableListOf<String>()
+        val deletedKeys = mutableListOf<Pair<String, Long>>()
+        val activeChat = TelegramSettings.targetChatId(context)
         val failed = mutableListOf<String>()
         for (entry in entries) {
             val chatId = entry.chatId ?: TelegramSettings.botChatId(context)
@@ -751,7 +781,7 @@ object TelegramService {
                 deleteMessageIds(context, chatId, ids, fromBot))
             if (confirmed) {
                 TelegramIndex.remove(context, entry.key)
-                deletedKeys.add(entry.key)
+                deletedKeys.add(entry.key to chatId)
             } else {
                 failed.add(entry.name)
                 TelegramIndex.recordError(
@@ -767,17 +797,29 @@ object TelegramService {
                     val now = iso(System.currentTimeMillis() / 1000)
                     syncWdcat(context, client) { catalog ->
                         var updated = catalog
-                        for (key in deletedKeys) updated = updated.remove(key, now)
+                        for ((key, chat) in deletedKeys) {
+                            if (chat == activeChat || chat == 0L) {
+                                updated = updated.remove(key, now)
+                            } else {
+                                TelegramSettings.addPendingWdcatDelete(
+                                    context, key, chat
+                                )
+                            }
+                        }
                         updated
                     }
                 } else {
-                    deletedKeys.forEach {
-                        TelegramSettings.addPendingWdcatDelete(context, it)
+                    deletedKeys.forEach { (key, chat) ->
+                        TelegramSettings.addPendingWdcatDelete(
+                            context, key, chat
+                        )
                     }
                 }
             } catch (e: Exception) {
-                deletedKeys.forEach {
-                    TelegramSettings.addPendingWdcatDelete(context, it)
+                deletedKeys.forEach { (key, chat) ->
+                    TelegramSettings.addPendingWdcatDelete(
+                        context, key, chat
+                    )
                 }
                 TelegramIndex.recordError(
                     "Fichas wdcat del borrado múltiple no retiradas " +
@@ -1185,14 +1227,23 @@ object TelegramService {
         if (password.isEmpty()) {
             throw Exception("wdcat cifrado sin contraseña en Ajustes → Telegram")
         }
+        // Solo el canal activo: cada canal tiene su wdcat.bin y
+        // no se mezclan catálogos entre canales. Sin canal elegido
+        // se mantiene el comportamiento anterior (bot/guardados).
         val chats = linkedSetOf<Long>()
         val target = TelegramSettings.targetChatId(context)
-        if (target != 0L) chats.add(target)
-        TelegramSettings.botChatId(context).toLongOrNull()?.let {
-            if (it != 0L) chats.add(it)
-        }
-        if (chats.isEmpty()) {
-            try { chats.add(TdTelegram.savedMessagesChatId()) } catch (e: Exception) { }
+        if (target != 0L) {
+            chats.add(target)
+        } else {
+            TelegramSettings.botChatId(context).toLongOrNull()?.let {
+                if (it != 0L) chats.add(it)
+            }
+            if (chats.isEmpty()) {
+                try {
+                    chats.add(TdTelegram.savedMessagesChatId())
+                } catch (e: Exception) {
+                }
+            }
         }
         val found = mutableListOf<Pair<WdcatCatalog, Long>>()
         val allIds = mutableListOf<Long>()
@@ -1259,7 +1310,9 @@ object TelegramService {
         } else {
             TelegramIndex.load(context)
             catalog = WdcatCatalog(
-                entries = TelegramIndex.entries.map {
+                entries = TelegramIndex.entries.filter {
+                    TelegramSettings.isActiveChannelEntry(context, it.chatId)
+                }.map {
                     Wdcat.entryFrom(it, null, null)
                 }
             )
@@ -1303,6 +1356,10 @@ object TelegramService {
     // Actualiza la ficha de una entrada ya existente (etiquetas,
     // título visible) en wdcat, conservando sus portadas.
     fun syncWdcatEntry(context: Context, entry: TelegramEntry) {
+        // Ficha de otro canal: no tocar el wdcat del activo.
+        if (!TelegramSettings.isActiveChannelEntry(context, entry.chatId)) {
+            return
+        }
         val client = useClient(context)
         if (!client && !TelegramSettings.botConfigured(context)) return
         syncWdcat(context, client) { catalog ->
@@ -1449,18 +1506,19 @@ object TelegramService {
             TelegramIndex.recordError("wdcat.bin no leído: ${e.message}")
         }
         TelegramIndex.load(context)
+        // Solo el canal activo, para no mezclar canales.
         val chats = linkedSetOf<Long>()
         val target = TelegramSettings.targetChatId(context)
-        if (target != 0L) chats.add(target)
-        TelegramSettings.botChatId(context).toLongOrNull()?.let {
-            if (it != 0L) chats.add(it)
-        }
-        TelegramIndex.entries.forEach { entry ->
-            entry.chatId?.let { if (it != 0L) chats.add(it) }
-        }
-        try {
-            chats.add(TdTelegram.savedMessagesChatId())
-        } catch (e: Exception) {
+        if (target != 0L) {
+            chats.add(target)
+        } else {
+            TelegramSettings.botChatId(context).toLongOrNull()?.let {
+                if (it != 0L) chats.add(it)
+            }
+            try {
+                chats.add(TdTelegram.savedMessagesChatId())
+            } catch (e: Exception) {
+            }
         }
         var changed = 0
         for (chatId in chats) {
@@ -1650,7 +1708,9 @@ object TelegramService {
         TelegramIndex.load(context)
         return namesAndSizes.filter { (name, size) ->
             TelegramIndex.entries.any {
-                it.name.equals(name, ignoreCase = true) && it.size == size
+                TelegramSettings.isActiveChannelEntry(context, it.chatId) &&
+                    it.name.equals(name, ignoreCase = true) &&
+                    it.size == size
             }
         }.map { it.first }
     }
@@ -1699,12 +1759,15 @@ object TelegramService {
         // viven en wdcat y se cachean en preferencias al sincronizar.
         val names = TelegramSettings.playlistNames(context)
         TelegramIndex.load(context)
-        val ids = TelegramIndex.entries.flatMap { it.playlists }.distinct()
+        val activeEntries = TelegramIndex.entries.filter {
+            TelegramSettings.isActiveChannelEntry(context, it.chatId)
+        }
+        val ids = activeEntries.flatMap { it.playlists }.distinct()
         return (names.keys + ids).distinct().map { id ->
             WdcatPlaylist(
                 id = id,
                 name = names[id] ?: id,
-                entryIds = TelegramIndex.entries
+                entryIds = activeEntries
                     .filter { id in it.playlists }.map { it.key }
             )
         }.sortedBy { it.name.lowercase() }
@@ -1718,7 +1781,9 @@ object TelegramService {
             ?: "lista-${System.currentTimeMillis().toString(36)}"
         TelegramSettings.savePlaylistName(context, id, name.trim())
         TelegramIndex.load(context)
-        val updated = TelegramIndex.entries.map { entry ->
+        val updated = TelegramIndex.entries.filter {
+            TelegramSettings.isActiveChannelEntry(context, it.chatId)
+        }.map { entry ->
             val inList = entry.key in entryKeys
             val lists = if (inList) {
                 (entry.playlists + id).distinct()
@@ -1756,7 +1821,10 @@ object TelegramService {
         TelegramSettings.removePlaylistName(context, playlist.id)
         TelegramIndex.load(context)
         val updated = TelegramIndex.entries
-            .filter { playlist.id in it.playlists }
+            .filter {
+                playlist.id in it.playlists &&
+                    TelegramSettings.isActiveChannelEntry(context, it.chatId)
+            }
             .map { it.copy(playlists = it.playlists - playlist.id) }
         updated.forEach { TelegramIndex.upsert(context, it) }
         val client = useClient(context)
@@ -1859,11 +1927,13 @@ object TelegramService {
             } catch (e: Exception) {
             }
         }
-        // 3) Fotograma/caratula descargando solo si es razonable.
+        // 3) Sin imagen oficial: captura en el segundo configurado
+        // (30 por defecto) descargando solo si es razonable.
         if (bitmap == null && entry.size in 1..80L * 1024 * 1024) {
             try {
                 val file = downloadEntry(context, entry) { _, _ -> }
                 bitmap = extractBitmap(
+                    context,
                     TgUploadFile(file, entry.name, entry.mimeType, 0)
                 )
             } catch (e: Exception) {
@@ -1902,7 +1972,8 @@ object TelegramService {
     ): Pair<Int, Int> {
         TelegramIndex.load(context)
         val missing = TelegramIndex.entries.filter {
-            TelegramIndex.previewFile(context, it) == null
+            TelegramSettings.isActiveChannelEntry(context, it.chatId) &&
+                TelegramIndex.previewFile(context, it) == null
         }
         var ok = 0
         var failed = 0
@@ -1957,16 +2028,32 @@ object TelegramService {
         return ok to failed
     }
 
+    // Ruta WebDAV del wdcat del canal activo: el primer canal usa
+    // wdcat.bin como siempre; los demás, wdcat-<chatId>.bin, para
+    // que las copias de cada canal no se pisen.
+    private fun wdcatWebdavTarget(context: Context): String {
+        val url = TelegramSettings.wdcatWebdavUrl(context)
+        val active = TelegramSettings.targetChatId(context)
+        val first = TelegramSettings.savedChannels(context)
+            .firstOrNull()?.chatId
+        val fileName = if (active == 0L || active == first) {
+            Wdcat.FILE_NAME
+        } else {
+            "wdcat-$active.bin"
+        }
+        return if (url.endsWith(Wdcat.FILE_NAME)) {
+            url.removeSuffix(Wdcat.FILE_NAME) + fileName
+        } else {
+            url.trimEnd('/') + "/" + fileName
+        }
+    }
+
     // Copia wdcat.bin cifrado en WebDAV (PUT con Basic auth).
     private fun saveWdcatToWebdav(context: Context, bytes: ByteArray) {
         val url = TelegramSettings.wdcatWebdavUrl(context)
         if (url.isEmpty()) return
         try {
-            val target = if (url.endsWith(Wdcat.FILE_NAME)) {
-                url
-            } else {
-                url.trimEnd('/') + "/" + Wdcat.FILE_NAME
-            }
+            val target = wdcatWebdavTarget(context)
             val conn = URL(target).openConnection() as HttpURLConnection
             conn.requestMethod = "PUT"
             conn.doOutput = true
@@ -2001,11 +2088,7 @@ object TelegramService {
     fun restoreWdcatFromWebdav(context: Context): Int {
         val url = TelegramSettings.wdcatWebdavUrl(context)
         if (url.isEmpty()) throw Exception("Sin WebDAV de wdcat configurado")
-        val target = if (url.endsWith(Wdcat.FILE_NAME)) {
-            url
-        } else {
-            url.trimEnd('/') + "/" + Wdcat.FILE_NAME
-        }
+        val target = wdcatWebdavTarget(context)
         val conn = URL(target).openConnection() as HttpURLConnection
         conn.connectTimeout = 15_000
         conn.readTimeout = 30_000

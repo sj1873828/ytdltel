@@ -3,6 +3,8 @@ package com.deniscerri.ytdl.ui.telegram
 import android.app.Activity
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -65,6 +67,33 @@ import java.io.File
 // el archivo entero: cifrado WDF2 descifrando bloques de 1 MiB, o en
 // claro pidiendo rangos de 1 MiB a TDLib. El WDF1 antiguo se descarga
 // completo como hasta ahora, y descargar/compartir/borrar siguen igual.
+// Botón ovalado tipo píldora (1.9.2.8): forma redondeada, buen
+// contraste y un poco de aire, para que la sección Telegram no se
+// vea tan básica. Mismo comportamiento que el botón de siempre.
+fun pillButton(
+    ctx: android.content.Context,
+    label: String,
+    background: Int = Color.rgb(42, 171, 238),
+    action: () -> Unit
+): Button = Button(ctx).apply {
+    text = label
+    isAllCaps = false
+    setTextColor(Color.WHITE)
+    textSize = 14f
+    setPadding(36, 18, 36, 18)
+    stateListAnimator = null
+    background = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = 999f
+        setColor(background)
+    }
+    layoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT
+    ).apply { setMargins(6, 6, 6, 6) }
+    setOnClickListener { action() }
+}
+
 object TelegramActions {
 
     fun mimeFor(file: File, type: DownloadType?): String? {
@@ -219,6 +248,7 @@ class TelegramFragment : Fragment() {
     private lateinit var selectionCount: TextView
     private lateinit var bottomBar: LinearLayout
     private lateinit var syncButton: Button
+    private lateinit var channelButton: Button
     private lateinit var playlistSelectedButton: Button
     // Orden y lista activa (1.9.2.7).
     private var sortKey = "fecha"
@@ -286,27 +316,17 @@ class TelegramFragment : Fragment() {
         val toolsRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        toolsRow.addView(Button(ctx).apply {
-            text = "Ordenar"
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            )
-            setOnClickListener { chooseSort(prefs) }
-        })
-        toolsRow.addView(Button(ctx).apply {
-            text = "Listas"
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            )
-            setOnClickListener { showPlaylists() }
-        })
-        toolsRow.addView(Button(ctx).apply {
-            text = "Completar portadas"
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            )
-            setOnClickListener { completeCovers() }
-        })
+        fun toolButton(label: String, action: () -> Unit): Button =
+            pillButton(ctx, label, Color.rgb(70, 110, 140), action).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { setMargins(6, 6, 6, 6) }
+            }
+        toolsRow.addView(toolButton("Ordenar") { chooseSort(prefs) })
+        toolsRow.addView(toolButton("Listas") { showPlaylists() })
+        toolsRow.addView(
+            toolButton("Completar portadas") { completeCovers() }
+        )
         root.addView(toolsRow)
 
         emptyText = TextView(ctx).apply {
@@ -337,13 +357,23 @@ class TelegramFragment : Fragment() {
             orientation = LinearLayout.HORIZONTAL
         }
         fun barButton(label: String, action: () -> Unit): Button =
-            Button(ctx).apply {
-                text = label
+            pillButton(ctx, label, action = action).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                )
-                setOnClickListener { action() }
+                ).apply { setMargins(6, 6, 6, 6) }
             }
+        // Canal activo: se cambia entre los guardados en ajustes;
+        // por defecto el primero. Cada canal muestra su galería y
+        // su wdcat, y las subidas van a ese canal.
+        channelButton = pillButton(
+            ctx, channelLabel(), Color.rgb(70, 110, 140)
+        ) { chooseChannel() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(6, 6, 6, 6) }
+        }
+        bottomBar.addView(channelButton)
         uploadButton = barButton("Subir") { startUpload() }
         selectButton = barButton("Seleccionar") {
             selectionMode = true
@@ -382,23 +412,18 @@ class TelegramFragment : Fragment() {
             )
             setPadding(8, 0, 8, 0)
         }
-        playlistSelectedButton = Button(ctx).apply {
-            text = "A lista"
-            setOnClickListener {
-                addToPlaylist(selectedKeys.toList())
-            }
+        playlistSelectedButton = pillButton(ctx, "A lista") {
+            addToPlaylist(selectedKeys.toList())
         }
-        deleteSelectedButton = Button(ctx).apply {
-            text = "Borrar seleccionados"
-            setOnClickListener { confirmDeleteSelected() }
-        }
-        cancelSelectionButton = Button(ctx).apply {
-            text = "Cancelar"
-            setOnClickListener {
-                selectionMode = false
-                selectedKeys.clear()
-                refresh()
-            }
+        deleteSelectedButton = pillButton(
+            ctx, "Borrar seleccionados", Color.rgb(200, 70, 60)
+        ) { confirmDeleteSelected() }
+        cancelSelectionButton = pillButton(
+            ctx, "Cancelar", Color.rgb(120, 130, 140)
+        ) {
+            selectionMode = false
+            selectedKeys.clear()
+            refresh()
         }
         selectionRow.addView(selectionCount)
         selectionRow.addView(playlistSelectedButton)
@@ -412,32 +437,96 @@ class TelegramFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         refresh()
-        // Al conectar con la pestaña: lee wdcat.bin del destino y
-        // reconstruye/completa la galería aunque el índice local
-        // esté vacío. Como máximo una vez por minuto.
-        val now = System.currentTimeMillis()
-        if (now - lastWdcatSync > 60_000 &&
-            TelegramSettings.clientConfigured(requireContext())
-        ) {
-            lastWdcatSync = now
-            val activity = activity ?: return
-            Thread {
-                try {
-                    val changed = TelegramService.syncWdcatFromTelegram(activity)
-                    if (changed > 0) {
-                        activity.runOnUiThread { if (isAdded) refresh() }
-                    }
-                } catch (e: Exception) {
-                    // Sin wdcat o sin sesión: galería local como siempre.
-                }
-            }.start()
+        syncWdcatNow(force = false)
+    }
+
+    private fun channelLabel(): String {
+        val ctx = context ?: return "Canal"
+        val title = TelegramSettings.targetChatTitle(ctx)
+        return if (title.isNotEmpty()) {
+            "Canal: $title ▾"
+        } else {
+            "Canal: Mensajes guardados ▾"
         }
+    }
+
+    // Cambiar de canal entre los guardados en ajustes: se carga
+    // su wdcat y su galería, y las subidas van a ese canal.
+    private fun chooseChannel() {
+        val ctx = requireContext()
+        val channels = TelegramSettings.savedChannels(ctx)
+        if (channels.isEmpty()) {
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle("Canales de destino")
+                .setMessage(
+                    "Aún no hay canales guardados. Añade el primero " +
+                        "en Más → Ajustes de Telegram → Canales de " +
+                        "destino."
+                )
+                .setPositiveButton("Entendido", null)
+                .show()
+            return
+        }
+        val active = TelegramSettings.targetChatId(ctx)
+        val labels = channels.mapIndexed { index, channel ->
+            val marks = mutableListOf<String>()
+            if (index == 0) marks.add("por defecto")
+            if (channel.chatId == active) marks.add("activo")
+            val suffix = if (marks.isEmpty()) {
+                ""
+            } else {
+                " (${marks.joinToString(", ")})"
+            }
+            "${index + 1}. ${channel.title}$suffix"
+        }.toTypedArray()
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle("Canal de destino")
+            .setItems(labels) { _, which ->
+                val channel = channels[which]
+                TelegramSettings.saveTarget(
+                    ctx, channel.chatId, channel.title
+                )
+                selectionMode = false
+                selectedKeys.clear()
+                activePlaylistId = null
+                activePlaylistName = ""
+                refresh()
+                syncWdcatNow(force = true)
+                Toast.makeText(
+                    ctx, "Canal: ${channel.title}", Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // Al conectar con la pestaña (o al cambiar de canal): lee
+    // wdcat.bin del canal activo y reconstruye/completa su
+    // galería aunque el índice local esté vacío.
+    private fun syncWdcatNow(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastWdcatSync <= 60_000) return
+        if (!TelegramSettings.clientConfigured(requireContext())) return
+        lastWdcatSync = now
+        val activity = activity ?: return
+        Thread {
+            try {
+                val changed = TelegramService.syncWdcatFromTelegram(activity)
+                if (changed > 0) {
+                    activity.runOnUiThread { if (isAdded) refresh() }
+                }
+            } catch (e: Exception) {
+                // Sin wdcat o sin sesión: galería local como siempre.
+            }
+        }.start()
     }
 
     private fun refresh() {
         if (!::recycler.isInitialized) return
         val ctx = requireContext()
-        val all = TelegramIndex.load(ctx)
+        val all = TelegramIndex.load(ctx).filter { entry ->
+            TelegramSettings.isActiveChannelEntry(ctx, entry.chatId)
+        }
         val filtered = all.filter { entry ->
             val typeOk = when (filter) {
                 "imagen" -> entry.isImage
@@ -480,6 +569,8 @@ class TelegramFragment : Fragment() {
             uploadButton.visibility = actionsVisibility
             viewButton.visibility = actionsVisibility
             syncButton.visibility = actionsVisibility
+            channelButton.visibility = actionsVisibility
+            channelButton.text = channelLabel()
             val selectionVisibility =
                 if (selectionMode) View.VISIBLE else View.GONE
             selectionCount.visibility = selectionVisibility
@@ -1469,6 +1560,7 @@ class TelegramSettingsActivity : AppCompatActivity() {
     private lateinit var code: EditText
     private lateinit var password2fa: EditText
     private lateinit var destination: TextView
+    private lateinit var channelList: LinearLayout
     private lateinit var botToken: EditText
     private lateinit var botChat: EditText
     private lateinit var topic: EditText
@@ -1502,9 +1594,11 @@ class TelegramSettingsActivity : AppCompatActivity() {
             return edit
         }
         fun button(label: String, action: () -> Unit): Button {
-            val btn = Button(this).apply {
-                text = label
-                setOnClickListener { action() }
+            val btn = pillButton(this, label, action = action).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(0, 6, 0, 6) }
             }
             root.addView(btn)
             return btn
@@ -1544,11 +1638,27 @@ class TelegramSettingsActivity : AppCompatActivity() {
             updateStatusDelayed()
         }
 
-        header("Destino de subida")
+        header("Canales de destino")
+        root.addView(TextView(this).apply {
+            text = "Guarda los canales que quieras: el primero es " +
+                "el de por defecto y en la pestaña Telegram cambias " +
+                "entre ellos al instante. Cada canal tiene su " +
+                "galería y su wdcat.bin, y las subidas van al canal " +
+                "activo. Toca un canal guardado para usarlo, hacerlo " +
+                "primero o quitarlo de la lista."
+        })
         destination = TextView(this)
         root.addView(destination)
-        button("Elegir destino (50 últimos)") { chooseDestination(recentOnly = true) }
-        button("Ver todos los chats") { chooseDestination(recentOnly = false) }
+        channelList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        root.addView(channelList)
+        button("Añadir canal (50 últimos)") {
+            chooseDestination(recentOnly = true)
+        }
+        button("Añadir canal (ver todos los chats)") {
+            chooseDestination(recentOnly = false)
+        }
 
         header("Bot de respaldo")
         botToken = field("Token del bot", TelegramSettings.botToken(this), password = true)
@@ -1596,6 +1706,34 @@ class TelegramSettingsActivity : AppCompatActivity() {
                 toast("Tamaño de troceo no válido: entre 1 y 1900 MB")
             } else {
                 toast("Troceo guardado: trozos de $value MB")
+            }
+        }
+
+        header("Previsualización de vídeo")
+        root.addView(TextView(this).apply {
+            text = "Si un vídeo no tiene imagen oficial de " +
+                "previsualización, se toma una captura en este " +
+                "segundo y eso será su preview. Por defecto 30 " +
+                "segundos; si el vídeo dura menos, la captura se " +
+                "hace en un punto válido cercano al final."
+        })
+        val previewSecond = field(
+            "Segundo de captura",
+            TelegramSettings.previewSecond(this).toString()
+        ).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        button("Guardar segundo de captura") {
+            val value = previewSecond.text.toString().trim().toIntOrNull()
+            if (value == null ||
+                !TelegramSettings.savePreviewSecond(this, value)
+            ) {
+                previewSecond.setText(
+                    TelegramSettings.previewSecond(this).toString()
+                )
+                toast("Segundo no válido: entre 0 y 86400")
+            } else {
+                toast("Captura de preview en el segundo $value")
             }
         }
 
@@ -1688,10 +1826,91 @@ class TelegramSettingsActivity : AppCompatActivity() {
             }
         val title = TelegramSettings.targetChatTitle(this)
         destination.text = if (title.isNotEmpty()) {
-            "Destino: $title"
+            "Canal activo: $title"
         } else {
-            "Destino: Mensajes guardados"
+            "Canal activo: Mensajes guardados"
         }
+        if (::channelList.isInitialized) {
+            channelList.removeAllViews()
+            val channels = TelegramSettings.savedChannels(this)
+            val active = TelegramSettings.targetChatId(this)
+            if (channels.isEmpty()) {
+                channelList.addView(TextView(this).apply {
+                    text = "Sin canales guardados todavía."
+                    setPadding(0, 8, 0, 8)
+                })
+            }
+            channels.forEachIndexed { index, channel ->
+                val marks = mutableListOf<String>()
+                if (index == 0) marks.add("★ por defecto")
+                if (channel.chatId == active) marks.add("● activo")
+                val suffix = if (marks.isEmpty()) {
+                    ""
+                } else {
+                    "  " + marks.joinToString(" · ")
+                }
+                val row = pillButton(
+                    this,
+                    "${index + 1}. ${channel.title}$suffix",
+                    if (channel.chatId == active) {
+                        Color.rgb(42, 171, 238)
+                    } else {
+                        Color.rgb(70, 110, 140)
+                    }
+                ) { channelOptions(channel) }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { setMargins(0, 6, 0, 6) }
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                }
+                channelList.addView(row)
+            }
+        }
+    }
+
+    private fun channelOptions(
+        channel: TelegramSettings.SavedChannel
+    ) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(channel.title)
+            .setItems(
+                arrayOf(
+                    "Usar ahora",
+                    "Hacer primero (por defecto)",
+                    "Quitar de guardados"
+                )
+            ) { _, which ->
+                when (which) {
+                    0 -> {
+                        TelegramSettings.saveTarget(
+                            this, channel.chatId, channel.title
+                        )
+                        toast("Canal activo: ${channel.title}")
+                    }
+                    1 -> {
+                        TelegramSettings.setDefaultChannel(
+                            this, channel.chatId
+                        )
+                        toast(
+                            "Primer canal (por defecto): " +
+                                channel.title
+                        )
+                    }
+                    else -> {
+                        TelegramSettings.removeSavedChannel(
+                            this, channel.chatId
+                        )
+                        toast(
+                            "Canal quitado de guardados: " +
+                                channel.title
+                        )
+                    }
+                }
+                updateStatus()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
     private fun chooseDestination(recentOnly: Boolean) {
@@ -1717,7 +1936,7 @@ class TelegramSettingsActivity : AppCompatActivity() {
                         .setItems(names) { _, which ->
                             val chat = chats[which]
                             TelegramSettings.saveTarget(this, chat.id, chat.title)
-                            toast("Destino: ${chat.title}")
+                            toast("Canal guardado y activo: ${chat.title}")
                             updateStatus()
                         }
                         .setNegativeButton("Cancelar", null)
@@ -1732,7 +1951,7 @@ class TelegramSettingsActivity : AppCompatActivity() {
                         dialog.listView?.setOnItemClickListener { _, _, which, _ ->
                             val chat = filtered[which]
                             TelegramSettings.saveTarget(this, chat.id, chat.title)
-                            toast("Destino: ${chat.title}")
+                            toast("Canal guardado y activo: ${chat.title}")
                             updateStatus()
                             dialog.dismiss()
                         }

@@ -47,17 +47,139 @@ object TelegramSettings {
     fun topicId(context: Context): Long? =
         prefs(context).getString("tg_topic_id", "")?.toLongOrNull()
 
-    fun targetChatId(context: Context): Long =
-        prefs(context).getLong("tg_target_chat_id", 0L)
+    // Canales de destino guardados (1.9.2.8): lista ordenada en
+    // ajustes; el primero es el canal por defecto y el activo es
+    // al que se sube y cuya galería/wdcat se muestra. El destino
+    // único anterior pasa a ser el primer canal, sin perder nada.
+    data class SavedChannel(val chatId: Long, val title: String)
 
-    fun targetChatTitle(context: Context): String =
-        prefs(context).getString("tg_target_chat_title", "") ?: ""
+    fun savedChannels(context: Context): List<SavedChannel> {
+        val raw = prefs(context).getString("tg_saved_channels", "") ?: ""
+        val list = mutableListOf<SavedChannel>()
+        if (raw.isNotEmpty()) {
+            try {
+                val array = JSONArray(raw)
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    val id = item.optLong("chatId", 0L)
+                    if (id != 0L && list.none { it.chatId == id }) {
+                        list.add(SavedChannel(id, item.optString("title")))
+                    }
+                }
+            } catch (e: Exception) {
+            }
+        }
+        if (list.isEmpty()) {
+            val legacyId = prefs(context).getLong("tg_target_chat_id", 0L)
+            if (legacyId != 0L) {
+                list.add(
+                    SavedChannel(
+                        legacyId,
+                        prefs(context)
+                            .getString("tg_target_chat_title", "") ?: ""
+                    )
+                )
+            }
+        }
+        return list
+    }
 
+    private fun storeChannels(context: Context, channels: List<SavedChannel>) {
+        val array = JSONArray()
+        channels.forEach {
+            array.put(
+                JSONObject().put("chatId", it.chatId).put("title", it.title)
+            )
+        }
+        prefs(context).edit()
+            .putString("tg_saved_channels", array.toString()).apply()
+    }
+
+    // Canal activo: el elegido en la pestaña Telegram; si no se ha
+    // cambiado nada, el primero guardado (por defecto).
+    fun targetChatId(context: Context): Long {
+        val active = prefs(context).getLong("tg_target_chat_id", 0L)
+        val channels = savedChannels(context)
+        return when {
+            channels.any { it.chatId == active } -> active
+            channels.isNotEmpty() -> channels.first().chatId
+            else -> active
+        }
+    }
+
+    fun targetChatTitle(context: Context): String {
+        val active = targetChatId(context)
+        return savedChannels(context)
+            .firstOrNull { it.chatId == active }?.title
+            ?: prefs(context).getString("tg_target_chat_title", "") ?: ""
+    }
+
+    // Añade el canal a los guardados (si ya estaba, actualiza su
+    // nombre) y lo deja activo: la primera selección desde
+    // Telegram es la lenta; después cambiar es instantáneo.
     fun saveTarget(context: Context, chatId: Long, title: String) {
+        if (chatId != 0L) {
+            val channels = savedChannels(context).toMutableList()
+            val index = channels.indexOfFirst { it.chatId == chatId }
+            if (index >= 0) {
+                channels[index] = SavedChannel(chatId, title)
+            } else {
+                channels.add(SavedChannel(chatId, title))
+            }
+            storeChannels(context, channels)
+        }
         prefs(context).edit()
             .putLong("tg_target_chat_id", chatId)
             .putString("tg_target_chat_title", title)
             .apply()
+    }
+
+    // Quita un canal de los guardados (no borra nada en Telegram).
+    // Si era el activo, pasa a activo el primero que quede.
+    fun removeSavedChannel(context: Context, chatId: Long) {
+        val channels = savedChannels(context)
+            .filter { it.chatId != chatId }
+        storeChannels(context, channels)
+        if (prefs(context).getLong("tg_target_chat_id", 0L) == chatId) {
+            val next = channels.firstOrNull()
+            prefs(context).edit()
+                .putLong("tg_target_chat_id", next?.chatId ?: 0L)
+                .putString("tg_target_chat_title", next?.title ?: "")
+                .apply()
+        }
+    }
+
+    // Hace un canal el primero (por defecto) y lo deja activo.
+    fun setDefaultChannel(context: Context, chatId: Long) {
+        val channels = savedChannels(context).toMutableList()
+        val index = channels.indexOfFirst { it.chatId == chatId }
+        if (index < 0) return
+        val channel = channels.removeAt(index)
+        channels.add(0, channel)
+        storeChannels(context, channels)
+        saveTarget(context, channel.chatId, channel.title)
+    }
+
+    // ¿Pertenece una ficha al canal activo? Las fichas antiguas sin
+    // chatId son del primer canal (o del chat del bot).
+    fun isActiveChannelEntry(context: Context, chatId: Long?): Boolean {
+        val active = targetChatId(context)
+        if (active == 0L) return true
+        if (chatId != null && chatId != 0L) return chatId == active
+        val first = savedChannels(context).firstOrNull()?.chatId
+        val bot = botChatId(context).toLongOrNull()
+        return active == first || active == bot
+    }
+
+    // Segundo de captura para la preview si no hay imagen oficial
+    // (1.9.2.8): por defecto 30, ya escrito en ajustes.
+    fun previewSecond(context: Context): Int =
+        prefs(context).getInt("tg_preview_second", 30).coerceIn(0, 86400)
+
+    fun savePreviewSecond(context: Context, value: Int): Boolean {
+        if (value !in 0..86400) return false
+        prefs(context).edit().putInt("tg_preview_second", value).apply()
+        return true
     }
 
     fun encryptByDefault(context: Context): Boolean =
@@ -85,18 +207,42 @@ object TelegramSettings {
     // Fichas borradas en local cuyo borrado en wdcat aún no se pudo
     // subir (sin sesión, sin red…): se reintenta en la siguiente
     // sincronización del catálogo, para no resucitarlas al leerlo.
-    fun pendingWdcatDeletes(context: Context): Set<String> =
+    // Borrados pendientes por canal («chatId|id»): al cambiar de
+    // canal no se aplican al wdcat de otro. Los antiguos sin canal
+    // se aplican al canal activo, como hasta ahora.
+    private fun pendingRaw(context: Context): Set<String> =
         prefs(context).getStringSet("tg_wdcat_pending_deletes", emptySet())
             ?: emptySet()
 
-    fun addPendingWdcatDelete(context: Context, id: String) {
+    fun pendingWdcatDeletes(context: Context): Set<String> {
+        val active = targetChatId(context)
+        return pendingRaw(context).mapNotNull { item ->
+            val sep = item.indexOf('|')
+            if (sep < 0) {
+                item
+            } else if (item.substring(0, sep).toLongOrNull() == active) {
+                item.substring(sep + 1)
+            } else {
+                null
+            }
+        }.toSet()
+    }
+
+    fun addPendingWdcatDelete(context: Context, id: String, chatId: Long) {
+        val key = if (chatId != 0L) "$chatId|$id" else id
         prefs(context).edit().putStringSet(
-            "tg_wdcat_pending_deletes", pendingWdcatDeletes(context) + id
+            "tg_wdcat_pending_deletes", pendingRaw(context) + key
         ).apply()
     }
 
     fun clearPendingWdcatDeletes(context: Context) {
-        prefs(context).edit().remove("tg_wdcat_pending_deletes").apply()
+        val active = targetChatId(context)
+        val rest = pendingRaw(context).filter { item ->
+            val sep = item.indexOf('|')
+            sep >= 0 && item.substring(0, sep).toLongOrNull() != active
+        }.toSet()
+        prefs(context).edit()
+            .putStringSet("tg_wdcat_pending_deletes", rest).apply()
     }
 
     // Copia wdcat en WebDAV (1.9.2.7): si hay URL configurada, cada
@@ -132,26 +278,47 @@ object TelegramSettings {
 
     // Nombres de listas de reproducción cacheados en local (viven
     // en wdcat; esto permite pintarlas sin descargar el catálogo).
-    fun playlistNames(context: Context): Map<String, String> {
+    // Nombres de listas por canal («chatId|id»): cada canal tiene
+    // sus listas en su wdcat. Los antiguos sin canal son del
+    // primer canal.
+    private fun playlistNamesRaw(context: Context): JSONObject {
         val raw = prefs(context).getString("tg_playlist_names", "") ?: ""
-        if (raw.isEmpty()) return emptyMap()
+        if (raw.isEmpty()) return JSONObject()
         return try {
-            val json = JSONObject(raw)
-            json.keys().asSequence().associateWith { json.optString(it) }
+            JSONObject(raw)
         } catch (e: Exception) {
-            emptyMap()
+            JSONObject()
         }
     }
 
+    fun playlistNames(context: Context): Map<String, String> {
+        val json = playlistNamesRaw(context)
+        val active = targetChatId(context)
+        val first = savedChannels(context).firstOrNull()?.chatId
+        val result = mutableMapOf<String, String>()
+        json.keys().forEach { key ->
+            val sep = key.indexOf('|')
+            if (sep < 0) {
+                if (active == first || active == 0L) {
+                    result[key] = json.optString(key)
+                }
+            } else if (key.substring(0, sep).toLongOrNull() == active) {
+                result[key.substring(sep + 1)] = json.optString(key)
+            }
+        }
+        return result
+    }
+
     fun savePlaylistName(context: Context, id: String, name: String) {
-        val json = JSONObject(playlistNames(context))
-        json.put(id, name)
+        val json = playlistNamesRaw(context)
+        json.put("${targetChatId(context)}|$id", name)
         prefs(context).edit()
             .putString("tg_playlist_names", json.toString()).apply()
     }
 
     fun removePlaylistName(context: Context, id: String) {
-        val json = JSONObject(playlistNames(context))
+        val json = playlistNamesRaw(context)
+        json.remove("${targetChatId(context)}|$id")
         json.remove(id)
         prefs(context).edit()
             .putString("tg_playlist_names", json.toString()).apply()
