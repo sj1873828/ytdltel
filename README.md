@@ -311,3 +311,77 @@ Autor: Ángel.
   (WDF2, claro o WDF1 antiguo) se siguen leyendo igual.
 
 Autor: Ángel.
+
+### 1.9.2.6
+
+- **wdcat.bin, el catálogo cifrado en el propio destino de
+  Telegram**: cada vez que se sube un archivo (vídeo, audio, imagen
+  u otro), además de los trozos y la preview, se actualiza en el
+  timeline un archivo llamado exactamente `wdcat.bin`. Dentro, cifrado
+  con la misma contraseña y sistema que los archivos, va una ficha
+  por archivo con su título, artista y duración si constan, tamaño,
+  fecha, si va cifrado, tamaño de troceo usado, la lista ordenada de
+  mensajes donde están sus trozos, el mensaje de preview y **dos
+  portadas embebidas**: una imagen pequeña (WebP ~320 px, para la
+  galería) y una imagen normal (WebP ~720 px, para el detalle),
+  sacadas del fotograma o la portada embebida del vídeo, de la
+  carátula del audio o de la propia imagen. Si no se puede sacar
+  imagen, la ficha va sin portada y la subida no se rompe.
+- **Al abrir la pestaña Telegram, lo primero es cargar wdcat.bin**:
+  la aplicación lo localiza en el timeline, lo descarga, lo descifra
+  y pinta portadas y títulos desde él, aunque el índice local esté
+  vacío (instalación nueva u otra aplicación, como la futura
+  videotel de solo consumir contenido; ytdltel sigue siendo la que
+  descarga con yt-dlp y sube). Cada ficha apunta a los mensajes de
+  sus trozos en el timeline, así que al tocar un videoclip se
+  reproduce en streaming desde esos trozos sin descargar el total.
+- Queda **una sola versión vigente** de wdcat.bin: al actualizar se
+  sube la nueva y se borra la anterior; si quedaran varias, manda la
+  de mayor revisión interna. Borrar una entrada quita también su
+  ficha del catálogo (si no se puede en ese momento, queda como
+  borrado pendiente y se reintenta en la siguiente sincronización),
+  y cambiar etiquetas o texto actualiza su ficha conservando las
+  portadas. Si actualizar wdcat.bin falla tras una subida, el
+  archivo subido no se pierde: se avisa en pantalla y se reintenta
+  al conectar o en la siguiente subida.
+- Es la única excepción a «el JSON de metadatos nunca se sube a
+  Telegram»: solo viaja este catálogo, cifrado entero; en el canal
+  se ve un `wdcat.bin` más, sin títulos ni imágenes legibles.
+  Límites honestos: con muchas fichas el catálogo crece (cada
+  portada pequeña ocupa unos 10-20 KB y la normal más), y si dos
+  aplicaciones suben a la vez al mismo destino, la última versión
+  del catálogo puede pisar la ficha de la otra hasta la siguiente
+  sincronización; los trozos no se pierden. Con solo bot (sin sesión
+  de cliente) el catálogo se construye desde el índice local y no
+  se pueden retirar versiones anteriores del timeline.
+
+#### Especificación wdcat (formato neutro, versión 1)
+
+Para que videotel u otra aplicación lo implemente igual:
+
+- Nombre visible en el destino: `wdcat.bin`.
+- Contenedor: cabecera de reconocimiento en claro `WDCAT` (5 bytes)
+  + 1 byte de versión de formato (`1`) + 2 bytes de reserva a cero,
+  seguida del catálogo JSON cifrado en **WDF1** (cabecera `WDF1` +
+  sal 16 + nonce 12 + AES-256-GCM con tag de 16, AAD fija
+  `wdFotos-telegram-v1`, clave PBKDF2-HMAC-SHA256 con 120.000
+  iteraciones y 32 bytes, desde la misma contraseña de cifrado).
+- JSON descifrado: `{format:"wdcat", version:1, revision:N,
+  updatedAt:"ISO-8601 UTC", entries:[ficha…]}`. `revision` sube en
+  cada cambio; entre varias copias manda la mayor revisión y, a
+  igual revisión, el `updatedAt` más reciente.
+- Ficha: `id` estable, `title`, `artist`, `type`
+  (`video`/`audio`/`image`/`other`), `durationSec`, `size` (bytes en
+  claro), `uploadedAt`, `encrypted`, `chunkMb`, `mimeType`, `chatId`,
+  `viaClient`, `format` (`PARTS`/`WDF2`/`WDF1`/null), `streaming`,
+  `originalMessageId`, `previewMessageId`, `tags`, `userText`,
+  `parts` (lista ordenada de trozos: `messageId`, `fileId`,
+  `fileUniqueId`, `remoteName`, `size`, `remoteSize`, `format`) y
+  portadas en base64 `coverSmall` (WebP ~320 px) y `coverNormal`
+  (WebP ~720 px), o null si no hay imagen.
+- Al conectar, la aplicación busca `wdcat.bin` en el historial del
+  destino, lo descifra, pinta la galería desde las fichas y, al
+  tocar una, reproduce desde los mensajes de `parts` en orden
+  (streaming por rangos, descifrando cada trozo según su formato).
+
+Autor: Ángel.

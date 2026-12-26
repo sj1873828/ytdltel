@@ -82,6 +82,23 @@ object TelegramSettings {
         return true
     }
 
+    // Fichas borradas en local cuyo borrado en wdcat aún no se pudo
+    // subir (sin sesión, sin red…): se reintenta en la siguiente
+    // sincronización del catálogo, para no resucitarlas al leerlo.
+    fun pendingWdcatDeletes(context: Context): Set<String> =
+        prefs(context).getStringSet("tg_wdcat_pending_deletes", emptySet())
+            ?: emptySet()
+
+    fun addPendingWdcatDelete(context: Context, id: String) {
+        prefs(context).edit().putStringSet(
+            "tg_wdcat_pending_deletes", pendingWdcatDeletes(context) + id
+        ).apply()
+    }
+
+    fun clearPendingWdcatDeletes(context: Context) {
+        prefs(context).edit().remove("tg_wdcat_pending_deletes").apply()
+    }
+
     fun clientConfigured(context: Context): Boolean =
         apiId(context).isNotEmpty() && apiHash(context).isNotEmpty() &&
             phone(context).isNotEmpty()
@@ -224,7 +241,11 @@ data class TelegramEntry(
     // archivos de un solo mensaje (también los antiguos WDF1/WDF2).
     // Claves extra del JSON: wdFotos las ignora al importar.
     val parts: List<TelegramPart> = emptyList(),
-    val partSizeMb: Int? = null
+    val partSizeMb: Int? = null,
+    // Artista y duración si constan en los metadatos del archivo:
+    // viajan en la ficha wdcat para que otra app los muestre.
+    val artist: String? = null,
+    val durationSec: Long? = null
 ) {
     val isMultipart: Boolean get() = parts.size > 1
 
@@ -302,6 +323,8 @@ data class TelegramEntry(
         put("streaming", streaming)
         put("parts", JSONArray().apply { parts.forEach { put(it.toJson()) } })
         put("partSizeMb", partSizeMb ?: JSONObject.NULL)
+        put("artist", artist ?: JSONObject.NULL)
+        put("durationSec", durationSec ?: JSONObject.NULL)
     }
 
     companion object {
@@ -342,7 +365,9 @@ data class TelegramEntry(
                     }
                 } ?: emptyList()),
                 partSizeMb = if (j.isNull("partSizeMb")) null
-                    else j.optInt("partSizeMb").takeIf { it > 0 }
+                    else j.optInt("partSizeMb").takeIf { it > 0 },
+                artist = stringOrNull("artist"),
+                durationSec = longOrNull("durationSec")
             )
         }
     }

@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.os.Build
+import android.util.Base64
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -28,7 +30,9 @@ data class TelegramUploadResult(
     var uploaded: Int = 0,
     var skipped: Int = 0,
     var failed: Int = 0,
-    val errors: MutableList<String> = mutableListOf()
+    val errors: MutableList<String> = mutableListOf(),
+    // Avisos que no pierden la subida (p. ej. wdcat no actualizado).
+    val warnings: MutableList<String> = mutableListOf()
 )
 
 // Subida a Telegram como en wdFotos: cuenta cliente (TDLib, hasta
@@ -39,8 +43,11 @@ data class TelegramUploadResult(
 // claro como nombre.part001, .part002…); si no lo supera, un solo
 // archivo como hasta ahora. La preview pequeña va primero; cifrado
 // por defecto (WDF2 en vídeo/audio, WDF1 en el resto) y registro en
-// el índice local con la lista de trozos en orden. El JSON de
-// metadatos nunca se sube a Telegram. Un fallo de preview nunca
+// el índice local con la lista de trozos en orden. Tras cada subida
+// se actualiza wdcat.bin, el catálogo cifrado en el propio destino
+// (excepción expresa de Ángel: solo ese archivo cifrado, con ficha,
+// título y portadas pequeña y normal de cada archivo). Un fallo de
+// preview nunca
 // aborta la subida; un fallo de trozo cancela y limpia lo subido.
 object TelegramService {
 
@@ -55,6 +62,9 @@ object TelegramService {
         "mp3", "m4a", "opus", "ogg", "oga", "wav", "flac", "aac", "mka",
         "wma", "aif", "aiff", "amr", "awb"
     )
+
+    @Volatile
+    private var lastWdcatWarning: String = ""
 
     private fun isVideoOrAudio(item: TgUploadFile): Boolean {
         val mime = item.mimeType ?: ""
@@ -99,6 +109,7 @@ object TelegramService {
             )
         }
         val result = TelegramUploadResult()
+        lastWdcatWarning = ""
         var done = 0
         for (item in items) {
             try {
@@ -111,6 +122,10 @@ object TelegramService {
                 result.failed++
                 result.errors.add("${item.name}: ${e.message}")
                 TelegramIndex.recordError("${item.name}: ${e.message}")
+            }
+            if (lastWdcatWarning.isNotEmpty()) {
+                result.warnings.add(lastWdcatWarning)
+                lastWdcatWarning = ""
             }
             done++
             onProgress(done, items.size, result.failed)
@@ -275,9 +290,8 @@ object TelegramService {
             } else {
                 null
             }
-            TelegramIndex.upsert(
-                context,
-                TelegramEntry(
+            val metadata = mediaMetadata(item)
+            val entry = TelegramEntry(
                     key = "${TelegramSettings.deviceId(context)}:${item.id}",
                     localId = item.id,
                     name = item.name,
@@ -308,9 +322,35 @@ object TelegramService {
                     },
                     streaming = media,
                     parts = if (multipart) sentParts.toList() else emptyList(),
-                    partSizeMb = if (multipart) chunkMb else null
+                    partSizeMb = if (multipart) chunkMb else null,
+                    artist = metadata.artist,
+                    durationSec = metadata.durationSec
                 )
-            )
+            TelegramIndex.upsert(context, entry)
+            // wdcat.bin: ficha con título y portadas pequeña y normal
+            // en el catálogo cifrado del destino. Si falla, la subida
+            // no se pierde: aviso visible y reintento al conectar o
+            // en la siguiente subida.
+            try {
+                val covers = extractCovers(item)
+                syncWdcat(context, client) { catalog ->
+                    catalog.upsert(
+                        Wdcat.entryFrom(
+                            entry.copy(
+                                chatId = entry.chatId
+                                    ?: TelegramSettings.botChatId(context)
+                                        .toLongOrNull()
+                            ),
+                            covers.first, covers.second
+                        ),
+                        iso(System.currentTimeMillis() / 1000)
+                    )
+                }
+            } catch (e: Exception) {
+                lastWdcatWarning =
+                    "Subido, pero wdcat.bin no se actualizó: ${e.message}"
+                TelegramIndex.recordError(lastWdcatWarning)
+            }
             return true
         } finally {
             previewFile.delete()
@@ -412,36 +452,113 @@ object TelegramService {
         }
     }
 
-    // Preview JPEG pequeña (320 px) del propio archivo seleccionado:
-    // imagen decodificada con muestreo o fotograma del vídeo. El audio
-    // no lleva preview.
-    private fun makePreview(context: Context, item: TgUploadFile): ByteArray? {
+
+    private data class MediaMeta(val artist: String?, val durationSec: Long?)
+
+    // Artista y duración de los metadatos del archivo, si constan.
+    private fun mediaMetadata(item: TgUploadFile): MediaMeta {
+        if (!isVideoOrAudio(item)) return MediaMeta(null, null)
         return try {
-            val mime = item.mimeType ?: ""
-            val bitmap: Bitmap? = when {
-                mime.startsWith("image/") -> {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(item.file.absolutePath)
+                val artist = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_ARTIST
+                )?.takeIf { it.isNotBlank() }
+                val durationMs = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_DURATION
+                )?.toLongOrNull()
+                MediaMeta(artist, durationMs?.let { it / 1000 })
+            } finally {
+                try { retriever.release() } catch (e: Exception) { }
+            }
+        } catch (e: Exception) {
+            MediaMeta(null, null)
+        }
+    }
+
+    // Imagen representativa del archivo: fotograma o portada
+    // embebida del vídeo, carátula embebida del audio, o la propia
+    // imagen. Null si no se puede sacar (la ficha va sin portada).
+    private fun extractBitmap(item: TgUploadFile): Bitmap? {
+        val mime = item.mimeType ?: ""
+        val ext = item.name.substringAfterLast('.', "").lowercase()
+        return try {
+            when {
+                mime.startsWith("image/") || ext in setOf(
+                    "jpg", "jpeg", "png", "webp", "gif", "heic", "heif"
+                ) -> {
+                    val bounds = BitmapFactory.Options()
+                        .apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeFile(item.file.absolutePath, bounds)
                     var sample = 1
-                    while (bounds.outWidth / (sample * 2) >= 320 &&
-                        bounds.outHeight / (sample * 2) >= 320) sample *= 2
+                    while (bounds.outWidth / (sample * 2) >= 720 &&
+                        bounds.outHeight / (sample * 2) >= 720) sample *= 2
                     BitmapFactory.decodeFile(
                         item.file.absolutePath,
                         BitmapFactory.Options().apply { inSampleSize = sample }
                     )
                 }
-                mime.startsWith("video/") -> {
+                isVideoOrAudio(item) -> {
                     val retriever = MediaMetadataRetriever()
                     try {
                         retriever.setDataSource(item.file.absolutePath)
-                        retriever.getFrameAtTime(0)
+                        val embedded = retriever.embeddedPicture
+                        val fromEmbedded = embedded?.let {
+                            BitmapFactory.decodeByteArray(it, 0, it.size)
+                        }
+                        fromEmbedded ?: if (mime.startsWith("video/") ||
+                            ext in videoExts
+                        ) {
+                            retriever.getFrameAtTime(
+                                1_000_000L,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                            ) ?: retriever.getFrameAtTime(0)
+                        } else {
+                            null
+                        }
                     } finally {
-                        retriever.release()
+                        try { retriever.release() } catch (e: Exception) { }
                     }
                 }
                 else -> null
             }
-            bitmap ?: return null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun webpBase64(bitmap: Bitmap, maxSide: Int, quality: Int): String? {
+        return try {
+            val scaled = scaleToMaxSide(bitmap, maxSide)
+            val out = ByteArrayOutputStream()
+            val format = if (Build.VERSION.SDK_INT >= 30) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                @Suppress("DEPRECATION") Bitmap.CompressFormat.WEBP
+            }
+            if (!scaled.compress(format, quality, out)) return null
+            out.toByteArray().takeIf { it.isNotEmpty() }
+                ?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // Portadas para la ficha wdcat: pequeña (~320 px, galería) y
+    // normal (~720 px, detalle), WebP en base64 dentro del catálogo
+    // cifrado.
+    private fun extractCovers(item: TgUploadFile): Pair<String?, String?> {
+        val bitmap = extractBitmap(item) ?: return null to null
+        return webpBase64(bitmap, 320, 70) to webpBase64(bitmap, 720, 80)
+    }
+
+    // Preview JPEG pequeña (320 px) del propio archivo seleccionado:
+    // imagen decodificada con muestreo o fotograma del vídeo. El audio
+    // no lleva preview.
+    private fun makePreview(context: Context, item: TgUploadFile): ByteArray? {
+        return try {
+            val bitmap = extractBitmap(item) ?: return null
             val scaled = scaleToMaxSide(bitmap, 320)
             val out = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
@@ -569,6 +686,26 @@ object TelegramService {
         val confirmed = ids.isEmpty() || (chatId != 0L &&
             deleteMessageIds(context, chatId, ids, fromBot))
         TelegramIndex.remove(context, entry.key)
+        // Quita también su ficha de wdcat; si no se puede subir el
+        // catálogo ahora, queda como borrado pendiente y se reintenta
+        // en la siguiente sincronización, sin resucitar la ficha.
+        try {
+            val client = useClient(context)
+            if (client || TelegramSettings.botConfigured(context)) {
+                syncWdcat(context, client) { catalog ->
+                    catalog.remove(
+                        entry.key, iso(System.currentTimeMillis() / 1000)
+                    )
+                }
+            } else {
+                TelegramSettings.addPendingWdcatDelete(context, entry.key)
+            }
+        } catch (e: Exception) {
+            TelegramSettings.addPendingWdcatDelete(context, entry.key)
+            TelegramIndex.recordError(
+                "Ficha wdcat de «${entry.name}» no retirada todavía: ${e.message}"
+            )
+        }
         return confirmed
     }
 
@@ -951,6 +1088,231 @@ object TelegramService {
         }
     }
 
+
+    // ---- wdcat.bin: catálogo cifrado en el destino de Telegram ----
+
+    private data class RemoteWdcat(
+        val catalog: WdcatCatalog,
+        val messageIds: List<Long>,
+        val chatId: Long
+    )
+
+    // Busca wdcat.bin en el timeline del destino (y bot chat si es
+    // otro), descarga las versiones que haya y devuelve la vigente:
+    // mayor revisión interna. Null si no existe todavía. Necesita
+    // sesión de cliente: el bot no puede leer el historial.
+    private fun fetchRemoteWdcat(context: Context): RemoteWdcat? {
+        val password = TelegramSettings.encryptionPassword(context)
+        if (password.isEmpty()) {
+            throw Exception("wdcat cifrado sin contraseña en Ajustes → Telegram")
+        }
+        val chats = linkedSetOf<Long>()
+        val target = TelegramSettings.targetChatId(context)
+        if (target != 0L) chats.add(target)
+        TelegramSettings.botChatId(context).toLongOrNull()?.let {
+            if (it != 0L) chats.add(it)
+        }
+        if (chats.isEmpty()) {
+            try { chats.add(TdTelegram.savedMessagesChatId()) } catch (e: Exception) { }
+        }
+        val found = mutableListOf<Pair<WdcatCatalog, Long>>()
+        val allIds = mutableListOf<Long>()
+        var foundChat = 0L
+        for (chatId in chats) {
+            var from = 0L
+            for (page in 0 until 10) {
+                val batch = TdTelegram.chatHistoryDocuments(chatId, from, 100)
+                if (batch.isEmpty()) break
+                for (msg in batch) {
+                    if (msg.fileName == Wdcat.FILE_NAME) {
+                        allIds.add(msg.messageId)
+                        foundChat = chatId
+                        try {
+                            val path = TdTelegram.downloadMessageFile(
+                                chatId, msg.messageId
+                            )
+                            val bytes = File(path).readBytes()
+                            if (Wdcat.isWdcat(bytes)) {
+                                found.add(Wdcat.decode(bytes, password) to msg.messageId)
+                            }
+                        } catch (e: Exception) {
+                            TelegramIndex.recordError(
+                                "wdcat.bin ilegible (mensaje #${msg.messageId}): ${e.message}"
+                            )
+                        }
+                    }
+                }
+                from = batch.last().messageId
+                if (batch.size < 100) break
+            }
+            if (found.isNotEmpty()) break
+        }
+        val newest = WdcatCatalog.newest(found.map { it.first }) ?: return null
+        return RemoteWdcat(newest, allIds.distinct(), foundChat)
+    }
+
+    // Descarga el wdcat vigente, aplica el cambio (incluidos los
+    // borrados pendientes), sube la nueva versión como wdcat.bin y
+    // borra las anteriores: queda una sola versión reconocible. Si
+    // el borrado de las viejas falla, la revisión interna resuelve
+    // cuál manda. Sin sesión de cliente (solo bot) se construye el
+    // catálogo desde el índice local y se sube, sin poder retirar
+    // versiones anteriores del timeline.
+    @Synchronized
+    fun syncWdcat(
+        context: Context,
+        client: Boolean,
+        mutate: (WdcatCatalog) -> WdcatCatalog
+    ) {
+        val password = TelegramSettings.encryptionPassword(context)
+        if (password.isEmpty()) {
+            throw Exception("wdcat cifrado sin contraseña en Ajustes → Telegram")
+        }
+        val now = iso(System.currentTimeMillis() / 1000)
+        var catalog: WdcatCatalog
+        var oldIds: List<Long> = emptyList()
+        var oldChat = 0L
+        if (client) {
+            val remote = fetchRemoteWdcat(context)
+            catalog = remote?.catalog ?: WdcatCatalog()
+            oldIds = remote?.messageIds ?: emptyList()
+            oldChat = remote?.chatId ?: 0L
+        } else {
+            TelegramIndex.load(context)
+            catalog = WdcatCatalog(
+                entries = TelegramIndex.entries.map {
+                    Wdcat.entryFrom(it, null, null)
+                }
+            )
+        }
+        val pending = TelegramSettings.pendingWdcatDeletes(context)
+        for (id in pending) catalog = catalog.remove(id, now)
+        catalog = mutate(catalog)
+        val bytes = Wdcat.encode(catalog, password)
+        val cacheDir = File(context.cacheDir, "telegram_upload").apply { mkdirs() }
+        val file = File(cacheDir, Wdcat.FILE_NAME)
+        try {
+            file.writeBytes(bytes)
+            if (client) {
+                TdTelegram.sendDocument(
+                    context, file,
+                    TelegramSettings.targetChatId(context),
+                    TelegramSettings.topicId(context)
+                )
+            } else {
+                botSendDocument(context, file, Wdcat.FILE_NAME)
+            }
+        } finally {
+            file.delete()
+        }
+        TelegramSettings.clearPendingWdcatDeletes(context)
+        if (client && oldIds.isNotEmpty() && oldChat != 0L) {
+            try {
+                deleteMessageIds(context, oldChat, oldIds, fromBot = false)
+            } catch (e: Exception) {
+                TelegramIndex.recordError(
+                    "wdcat.bin anterior no borrado; manda la revisión " +
+                        "${catalog.revision}: ${e.message}"
+                )
+            }
+        }
+    }
+
+    // Actualiza la ficha de una entrada ya existente (etiquetas,
+    // título visible) en wdcat, conservando sus portadas.
+    fun syncWdcatEntry(context: Context, entry: TelegramEntry) {
+        val client = useClient(context)
+        if (!client && !TelegramSettings.botConfigured(context)) return
+        syncWdcat(context, client) { catalog ->
+            val old = catalog.entries.firstOrNull { it.id == entry.key }
+            catalog.upsert(
+                Wdcat.entryFrom(entry, old?.coverSmall, old?.coverNormal),
+                iso(System.currentTimeMillis() / 1000)
+            )
+        }
+    }
+
+    // Al conectar: descarga wdcat.bin del destino y reconstruye o
+    // completa la galería aunque el índice local esté vacío. Fusión
+    // por id sin duplicar: lo local conserva etiquetas y preview;
+    // la ficha aporta título, trozos y portada pequeña, que queda
+    // guardada como preview para pintar sin descargar los vídeos.
+    // Devuelve cuántas entradas se añadieron o completaron.
+    @Synchronized
+    fun syncWdcatFromTelegram(context: Context): Int {
+        if (!TelegramSettings.clientConfigured(context)) return 0
+        if (!useClient(context)) return 0
+        val remote = fetchRemoteWdcat(context) ?: return 0
+        val pending = TelegramSettings.pendingWdcatDeletes(context)
+        TelegramIndex.load(context)
+        var changed = 0
+        for (ficha in remote.catalog.entries) {
+            if (ficha.id in pending) continue
+            val fromCat = Wdcat.toTelegramEntry(ficha)
+            val existing = TelegramIndex.entries.firstOrNull { it.key == ficha.id }
+            var merged = if (existing == null) {
+                fromCat
+            } else {
+                existing.copy(
+                    name = if (existing.name.startsWith("Telegram ")) {
+                        ficha.title
+                    } else {
+                        existing.name
+                    },
+                    size = if (ficha.size > 0) ficha.size else existing.size,
+                    mimeType = existing.mimeType ?: ficha.mimeType,
+                    encrypted = ficha.encrypted,
+                    format = ficha.format ?: existing.format,
+                    streaming = ficha.streaming || existing.streaming,
+                    parts = if (ficha.parts.isNotEmpty()) ficha.parts
+                        else existing.parts,
+                    partSizeMb = ficha.chunkMb ?: existing.partSizeMb,
+                    previewMessageId = existing.previewMessageId
+                        ?: ficha.previewMessageId,
+                    chatId = existing.chatId ?: ficha.chatId,
+                    artist = existing.artist ?: ficha.artist,
+                    durationSec = existing.durationSec ?: ficha.durationSec
+                )
+            }
+            // Portada pequeña de la ficha como preview local.
+            if (TelegramIndex.previewFile(context, merged) == null &&
+                ficha.coverSmall != null
+            ) {
+                try {
+                    val bytes = Base64.decode(ficha.coverSmall, Base64.DEFAULT)
+                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bitmap != null) {
+                        val out = ByteArrayOutputStream()
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                        val jpeg = out.toByteArray()
+                        val mid = merged.originalMessageId ?: 0L
+                        if (jpeg.isNotEmpty() && mid != 0L) {
+                            val thumb = TelegramIndex.savePreview(
+                                context, merged.chatId ?: remote.chatId, mid, jpeg
+                            )
+                            merged = merged.copy(thumbFile = thumb)
+                        }
+                    }
+                } catch (e: Exception) {
+                }
+            }
+            if (merged != existing) {
+                TelegramIndex.upsert(context, merged)
+                changed++
+            }
+        }
+        if (pending.isNotEmpty()) {
+            try {
+                syncWdcat(context, client = true) { it }
+            } catch (e: Exception) {
+                TelegramIndex.recordError(
+                    "Borrados wdcat pendientes no subidos: ${e.message}"
+                )
+            }
+        }
+        return changed
+    }
+
     // Reconstruye índice y previews desde el historial del chat destino
     // (y Mensajes guardados): lo subido se reconoce por su nombre opaco
     // y la preview es el mensaje pequeño inmediatamente anterior.
@@ -968,6 +1330,14 @@ object TelegramService {
                     "Ajustes → Telegram para ver las previews."
             )
             return 0
+        }
+        // wdcat primero: si el catálogo existe, la galería se
+        // reconstruye desde él con títulos y portadas.
+        var wdcatChanged = 0
+        try {
+            wdcatChanged = syncWdcatFromTelegram(context)
+        } catch (e: Exception) {
+            TelegramIndex.recordError("wdcat.bin no leído: ${e.message}")
         }
         TelegramIndex.load(context)
         val chats = linkedSetOf<Long>()
@@ -1002,7 +1372,8 @@ object TelegramService {
             }.toSet()
             val candidates = all
                 .filter {
-                    (it.isPhoto || opaquePattern.matches(it.fileName)) &&
+                    it.fileName != Wdcat.FILE_NAME &&
+                        (it.isPhoto || opaquePattern.matches(it.fileName)) &&
                         it.messageId !in knownIds
                 }
                 .sortedBy { it.messageId }
@@ -1155,7 +1526,7 @@ object TelegramService {
             }
         }
         if (changed > 0) TelegramIndex.lastError = ""
-        return changed
+        return changed + wdcatChanged
     }
 
     private fun normalizeThumb(bytes: ByteArray): ByteArray? {

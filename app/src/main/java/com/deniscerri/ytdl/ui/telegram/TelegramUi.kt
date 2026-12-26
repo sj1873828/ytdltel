@@ -98,10 +98,15 @@ object TelegramActions {
                 }
                 val result = TelegramService.uploadItems(activity, uploads, false) { _, _, _ -> }
                 activity.runOnUiThread {
-                    val msg = when {
+                    val base = when {
                         result.failed > 0 -> "Error al subir: ${result.errors.firstOrNull() ?: ""}"
                         result.uploaded > 0 -> "Subido a Telegram"
                         else -> "Ya estaba subido a Telegram"
+                    }
+                    val msg = if (result.warnings.isNotEmpty()) {
+                        base + ". " + result.warnings.first()
+                    } else {
+                        base
                     }
                     Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
                 }
@@ -153,6 +158,7 @@ class TelegramFragment : Fragment() {
     private lateinit var recycler: RecyclerView
     private lateinit var emptyText: TextView
     private var shown: List<TelegramEntry> = emptyList()
+    private var lastWdcatSync = 0L
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
@@ -221,6 +227,26 @@ class TelegramFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         refresh()
+        // Al conectar con la pestaña: lee wdcat.bin del destino y
+        // reconstruye/completa la galería aunque el índice local
+        // esté vacío. Como máximo una vez por minuto.
+        val now = System.currentTimeMillis()
+        if (now - lastWdcatSync > 60_000 &&
+            TelegramSettings.clientConfigured(requireContext())
+        ) {
+            lastWdcatSync = now
+            val activity = activity ?: return
+            Thread {
+                try {
+                    val changed = TelegramService.syncWdcatFromTelegram(activity)
+                    if (changed > 0) {
+                        activity.runOnUiThread { if (isAdded) refresh() }
+                    }
+                } catch (e: Exception) {
+                    // Sin wdcat o sin sesión: galería local como siempre.
+                }
+            }.start()
+        }
     }
 
     private fun refresh() {
@@ -365,12 +391,20 @@ class TelegramFragment : Fragment() {
             .setView(layout)
             .setNegativeButton("Cancelar", null)
             .setPositiveButton("Guardar") { _, _ ->
-                TelegramIndex.updateTags(
-                    ctx, entry.key,
-                    tagsInput.text.toString().trim(),
-                    textInput.text.toString().trim()
-                )
+                val tags = tagsInput.text.toString().trim()
+                val text = textInput.text.toString().trim()
+                TelegramIndex.updateTags(ctx, entry.key, tags, text)
                 refresh()
+                // La ficha wdcat lleva etiquetas y texto: se actualiza
+                // en el catálogo del destino en segundo plano.
+                Thread {
+                    try {
+                        TelegramService.syncWdcatEntry(
+                            ctx, entry.copy(tags = tags, userText = text)
+                        )
+                    } catch (e: Exception) {
+                    }
+                }.start()
             }
             .show()
     }

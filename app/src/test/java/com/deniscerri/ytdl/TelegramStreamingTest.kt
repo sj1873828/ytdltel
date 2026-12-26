@@ -117,3 +117,89 @@ class TelegramChunkingTest {
         org.junit.Assert.assertTrue(entry.isStreamable)
     }
 }
+
+// wdcat.bin (1.9.2.6): catálogo cifrado en el destino con fichas,
+// portadas y trozos; fusión por id y revisión que resuelve versiones.
+class WdcatTest {
+
+    private fun ficha(id: String, title: String) =
+        com.deniscerri.ytdl.telegram.WdcatEntry(
+            id = id, title = title, artist = "Presuntos Implicados",
+            type = "video", durationSec = 210, size = 12_000_000,
+            uploadedAt = "2026-12-26T20:00:00.000Z", encrypted = true,
+            chunkMb = 1, mimeType = "video/mp4", chatId = 42,
+            viaClient = true, format = "PARTS", streaming = true,
+            originalMessageId = 100, previewMessageId = 99,
+            parts = listOf(
+                com.deniscerri.ytdl.telegram.TelegramPart(
+                    100, "f1", "u1", "a.bin", 1_000_000, 1_000_060, "WDF2"
+                ),
+                com.deniscerri.ytdl.telegram.TelegramPart(
+                    101, "f2", "u2", "b.bin", 1_000_000, 1_000_060, "WDF2"
+                )
+            ),
+            coverSmall = "cGVxdWVcdA==", coverNormal = "bm9ybWFs"
+        )
+
+    @Test
+    fun upsertReplacesByIdAndRevisionGrows() {
+        val catalog = com.deniscerri.ytdl.telegram.WdcatCatalog()
+            .upsert(ficha("a", "Uno"), "2026-12-26T20:00:00.000Z")
+            .upsert(ficha("b", "Dos"), "2026-12-26T20:01:00.000Z")
+            .upsert(ficha("a", "Uno nuevo"), "2026-12-26T20:02:00.000Z")
+        org.junit.Assert.assertEquals(3L, catalog.revision)
+        org.junit.Assert.assertEquals(2, catalog.entries.size)
+        org.junit.Assert.assertEquals(
+            "Uno nuevo", catalog.entries.first { it.id == "a" }.title
+        )
+        val removed = catalog.remove("a", "2026-12-26T20:03:00.000Z")
+        org.junit.Assert.assertEquals(4L, removed.revision)
+        org.junit.Assert.assertEquals(1, removed.entries.size)
+        org.junit.Assert.assertEquals(
+            removed, removed.remove("no-existe", "2026-12-26T20:04:00.000Z")
+        )
+    }
+
+    @Test
+    fun newestRevisionWins() {
+        val old = com.deniscerri.ytdl.telegram.WdcatCatalog(
+            revision = 2, updatedAt = "2026-12-26T21:00:00.000Z"
+        )
+        val new = com.deniscerri.ytdl.telegram.WdcatCatalog(
+            revision = 5, updatedAt = "2026-12-26T20:00:00.000Z"
+        )
+        org.junit.Assert.assertEquals(
+            new,
+            com.deniscerri.ytdl.telegram.WdcatCatalog.newest(listOf(old, new))
+        )
+    }
+
+    @Test
+    fun fichaBecomesGalleryEntryWithPartsAndCovers() {
+        val entry = com.deniscerri.ytdl.telegram.Wdcat
+            .toTelegramEntry(ficha("a", "Videoclip"))
+        org.junit.Assert.assertEquals("Videoclip", entry.name)
+        org.junit.Assert.assertTrue(entry.isVideo)
+        org.junit.Assert.assertTrue(entry.isMultipart)
+        org.junit.Assert.assertTrue(entry.isStreamable)
+        org.junit.Assert.assertEquals(2, entry.parts.size)
+        org.junit.Assert.assertEquals("Presuntos Implicados", entry.artist)
+    }
+
+    @Test
+    fun containerHeaderIsRecognised() {
+        val header = byteArrayOf(
+            'W'.code.toByte(), 'D'.code.toByte(), 'C'.code.toByte(),
+            'A'.code.toByte(), 'T'.code.toByte(), 1, 0, 0
+        )
+        org.junit.Assert.assertTrue(
+            com.deniscerri.ytdl.telegram.Wdcat.isWdcat(header)
+        )
+        org.junit.Assert.assertFalse(
+            com.deniscerri.ytdl.telegram.Wdcat.isWdcat("WDF1xxxx".toByteArray())
+        )
+        org.junit.Assert.assertEquals(
+            "wdcat.bin", com.deniscerri.ytdl.telegram.Wdcat.FILE_NAME
+        )
+    }
+}
