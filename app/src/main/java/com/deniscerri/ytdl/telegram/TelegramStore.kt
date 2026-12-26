@@ -67,6 +67,21 @@ object TelegramSettings {
         prefs(context).edit().putBoolean("tg_encrypt", value).apply()
     }
 
+    // Tamaño de troceo al subir a Telegram, en MB (1 MB = 1048576
+    // bytes): por defecto 1, ya preescrito en ajustes. Si el archivo
+    // supera ese tamaño se sube partido en mensajes separados de ese
+    // tamaño (el último puede ser menor); si no lo supera, un solo
+    // archivo como siempre. Mínimo 1 y máximo 1900 (bajo el límite
+    // de 2 GB de Telegram); un valor inválido vuelve a 1.
+    fun chunkSizeMb(context: Context): Int =
+        prefs(context).getInt("tg_chunk_mb", 1).coerceIn(1, 1900)
+
+    fun saveChunkSizeMb(context: Context, value: Int): Boolean {
+        if (value !in 1..1900) return false
+        prefs(context).edit().putInt("tg_chunk_mb", value).apply()
+        return true
+    }
+
     fun clientConfigured(context: Context): Boolean =
         apiId(context).isNotEmpty() && apiHash(context).isNotEmpty() &&
             phone(context).isNotEmpty()
@@ -104,6 +119,75 @@ object TelegramSettings {
     }
 }
 
+// Un trozo de un archivo subido partido a Telegram: mensaje propio
+// en el destino, en orden. size = bytes en claro de este trozo;
+// remoteSize = bytes del archivo tal como está en Telegram (con
+// cabecera/tags si va cifrado). format: "WDF2"/"WDF1" si va cifrado,
+// null si va en claro (.partNNN).
+data class TelegramPart(
+    val messageId: Long,
+    val fileId: String?,
+    val fileUniqueId: String?,
+    val remoteName: String,
+    val size: Long,
+    val remoteSize: Long,
+    val format: String?
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("messageId", messageId)
+        put("fileId", fileId ?: JSONObject.NULL)
+        put("fileUniqueId", fileUniqueId ?: JSONObject.NULL)
+        put("remoteName", remoteName)
+        put("size", size)
+        put("remoteSize", remoteSize)
+        put("format", format ?: JSONObject.NULL)
+    }
+
+    companion object {
+        fun fromJson(j: JSONObject): TelegramPart = TelegramPart(
+            messageId = j.optLong("messageId"),
+            fileId = if (j.isNull("fileId")) null
+                else j.optString("fileId").takeIf { it.isNotEmpty() },
+            fileUniqueId = if (j.isNull("fileUniqueId")) null
+                else j.optString("fileUniqueId").takeIf { it.isNotEmpty() },
+            remoteName = j.optString("remoteName"),
+            size = j.optLong("size"),
+            remoteSize = j.optLong("remoteSize"),
+            format = if (j.isNull("format")) null
+                else j.optString("format").takeIf { it.isNotEmpty() }
+        )
+    }
+}
+
+// Troceo real al subir: tamaños en claro de cada trozo y nombre en
+// claro de cada parte. Con 1 MB y un archivo de 12 MB salen 12
+// trozos; el último puede ser menor. Sin superar el tamaño, un solo
+// trozo (se sube como hasta ahora, sin .part).
+object TelegramChunking {
+    const val MB: Long = 1024L * 1024L
+
+    fun partSizes(totalBytes: Long, chunkMb: Int): List<Long> {
+        val chunk = chunkMb.coerceIn(1, 1900) * MB
+        if (totalBytes <= chunk) return listOf(totalBytes)
+        val sizes = mutableListOf<Long>()
+        var remaining = totalBytes
+        while (remaining > chunk) {
+            sizes.add(chunk)
+            remaining -= chunk
+        }
+        if (remaining > 0) sizes.add(remaining)
+        return sizes
+    }
+
+    // nombre.mp4.part001, nombre.mp4.part002… (ancho según el total).
+    fun partName(originalName: String, index: Int, count: Int): String {
+        val safe = originalName.ifEmpty { "archivo" }
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val width = maxOf(3, count.toString().length)
+        return safe + ".part" + (index + 1).toString().padStart(width, '0')
+    }
+}
+
 data class TelegramEntry(
     val key: String,
     val localId: String,
@@ -134,14 +218,22 @@ data class TelegramEntry(
     // detecta por la cabecera al abrirlo). Son claves extra del JSON:
     // wdFotos las ignora al importar y la compatibilidad se mantiene.
     val format: String? = null,
-    val streaming: Boolean = false
+    val streaming: Boolean = false,
+    // Troceo real (1.9.2.5): si el archivo se subió partido, la lista
+    // de trozos en orden y el tamaño de troceo usado en MB. Vacía en
+    // archivos de un solo mensaje (también los antiguos WDF1/WDF2).
+    // Claves extra del JSON: wdFotos las ignora al importar.
+    val parts: List<TelegramPart> = emptyList(),
+    val partSizeMb: Int? = null
 ) {
+    val isMultipart: Boolean get() = parts.size > 1
+
     // En streaming sin descargar entero: WDF2 cifrado por bloques de
     // 1 MiB, o en claro por rangos de 1 MiB de TDLib. El WDF1 antiguo
     // no, porque es un solo bloque GCM.
     val isStreamable: Boolean
         get() = (isVideo || isAudio) &&
-            (!encrypted || format == "WDF2" || streaming)
+            (isMultipart || !encrypted || format == "WDF2" || streaming)
 
     val isVideo: Boolean
         get() = (mimeType ?: "").startsWith("video/") ||
@@ -208,6 +300,8 @@ data class TelegramEntry(
         put("userText", userText)
         put("format", format ?: JSONObject.NULL)
         put("streaming", streaming)
+        put("parts", JSONArray().apply { parts.forEach { put(it.toJson()) } })
+        put("partSizeMb", partSizeMb ?: JSONObject.NULL)
     }
 
     companion object {
@@ -241,7 +335,14 @@ data class TelegramEntry(
                 tags = j.optString("tags"),
                 userText = j.optString("userText"),
                 format = stringOrNull("format"),
-                streaming = j.optBoolean("streaming")
+                streaming = j.optBoolean("streaming"),
+                parts = (j.optJSONArray("parts")?.let { array ->
+                    (0 until array.length()).map {
+                        TelegramPart.fromJson(array.getJSONObject(it))
+                    }
+                } ?: emptyList()),
+                partSizeMb = if (j.isNull("partSizeMb")) null
+                    else j.optInt("partSizeMb").takeIf { it > 0 }
             )
         }
     }
@@ -325,7 +426,9 @@ object TelegramIndex {
                 streaming = entry.streaming || existing.streaming,
                 encrypted = if (entry.format != null) entry.encrypted
                 else existing.encrypted,
-                size = if (entry.format != null) entry.size else existing.size
+                size = if (entry.format != null) entry.size else existing.size,
+                parts = existing.parts,
+                partSizeMb = existing.partSizeMb
             )
         }
         if (merged == existing) return false

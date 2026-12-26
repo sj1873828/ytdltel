@@ -20,6 +20,92 @@ interface TelegramStreamReader {
     val plainSize: Long
     val chunkSize: Int
     fun plainChunk(index: Long): ByteArray
+
+    // Lee [length] bytes en claro desde [offset], cruzando bloques
+    // internos si hace falta. Lo usa el lector multiparte para pedir
+    // a cada trozo solo el rango que toca.
+    fun readAt(offset: Long, length: Int): ByteArray {
+        require(offset in 0 until plainSize && length > 0) {
+            "rango fuera del archivo: $offset+$length de $plainSize"
+        }
+        val wanted = minOf(length.toLong(), plainSize - offset).toInt()
+        val out = ByteArray(wanted)
+        var done = 0
+        while (done < wanted) {
+            val position = offset + done
+            val index = position / chunkSize
+            val chunk = plainChunk(index)
+            val within = (position - index * chunkSize).toInt()
+            val count = minOf(wanted - done, chunk.size - within)
+            chunk.copyInto(out, done, within, within + count)
+            done += count
+        }
+        return out
+    }
+}
+
+// Archivo subido partido en trozos (mensajes separados en Telegram):
+// se reproduce como un solo archivo. Cada bloque de lectura de
+// 1 MiB se compone pidiendo a cada trozo afectado solo su rango
+// (descifrando si el trozo va en WDF2, por rangos de TDLib si va en
+// claro), así el seek cruza trozos sin descargar el total. Los
+// lectores de trozo se crean bajo demanda con [openPart].
+class MultiPartTelegramStreamReader(
+    private val parts: List<TelegramPart>,
+    override val plainSize: Long,
+    private val openPart: (TelegramPart) -> TelegramStreamReader
+) : TelegramStreamReader {
+
+    override val chunkSize: Int get() = WdfCrypto.WDF2_CHUNK_SIZE
+
+    private val starts: LongArray = LongArray(parts.size).also { array ->
+        var acc = 0L
+        parts.forEachIndexed { i, part -> array[i] = acc; acc += part.size }
+    }
+    private val readers = arrayOfNulls<TelegramStreamReader>(parts.size)
+    private val cache = ChunkCache()
+    private val lock = Any()
+
+    private fun readerFor(partIndex: Int): TelegramStreamReader {
+        readers[partIndex]?.let { return it }
+        val reader = openPart(parts[partIndex])
+        readers[partIndex] = reader
+        return reader
+    }
+
+    override fun readAt(offset: Long, length: Int): ByteArray {
+        require(offset in 0 until plainSize && length > 0) {
+            "rango fuera del archivo: $offset+$length de $plainSize"
+        }
+        val wanted = minOf(length.toLong(), plainSize - offset).toInt()
+        val out = ByteArray(wanted)
+        synchronized(lock) {
+            var done = 0
+            while (done < wanted) {
+                val position = offset + done
+                var partIndex = starts.indexOfLast { it <= position }
+                if (partIndex < 0) partIndex = 0
+                val within = position - starts[partIndex]
+                val available = parts[partIndex].size - within
+                require(available > 0) { "trozo ${partIndex + 1} vacío en el índice" }
+                val count = minOf((wanted - done).toLong(), available).toInt()
+                val bytes = readerFor(partIndex).readAt(within, count)
+                bytes.copyInto(out, done, 0, count)
+                done += count
+            }
+        }
+        return out
+    }
+
+    override fun plainChunk(index: Long): ByteArray {
+        cache.get(index)?.let { return it }
+        val offset = index * chunkSize
+        require(offset in 0 until plainSize) { "bloque fuera de rango: $index" }
+        val length = minOf(chunkSize.toLong(), plainSize - offset).toInt()
+        val chunk = readAt(offset, length)
+        cache.put(index, chunk)
+        return chunk
+    }
 }
 
 // Ventana de descarga de TDLib para un archivo: apunta con unos

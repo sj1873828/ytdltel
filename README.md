@@ -283,3 +283,31 @@ Autor: Ángel.
 - Nombre de la APK generada según la versión (ytdltel-1.9.2.4-…).
 
 Autor: Ángel.
+
+### 1.9.2.5
+
+- **Troceo real al subir a Telegram**: nuevo ajuste en Ajustes de
+  Telegram, «Tamaño de troceo (MB)», por defecto **1** ya preescrito.
+  Si el archivo supera ese tamaño se parte y cada trozo se sube como
+  mensaje/archivo separado en el destino: con 1 MB un archivo de
+  12 MB se ve en el canal como 12 trozos (el último puede ser
+  menor), no como el archivo completo. Si pones 10 serán trozos de
+  10 MB, si pones 100, de 100 MB (mínimo 1, máximo 1900). Si el
+  archivo no supera el tamaño, se sube en un solo archivo como
+  hasta ahora.
+- Cifrado: cada trozo con nombre opaco `.bin` y sin texto (vídeo y
+  audio en WDF2, el resto en WDF1). En claro: `nombre.mp4.part001`,
+  `.part002`… para que en el canal se vea el troceo. La preview va
+  primero como siempre y el índice local guarda la lista de trozos
+  en orden (mensaje, tamaño, formato); el JSON de metadatos nunca se
+  sube a Telegram. Si un trozo falla a mitad, se borran los ya
+  subidos y no queda entrada en el índice.
+- Reproducción en la pestaña Telegram como un solo archivo, pidiendo
+  a cada trozo solo el rango que toca, con seek adelante y atrás
+  cruzando trozos, cifrado y sin cifrar, sin descargar el total.
+  Descargar completo reconstruye el original uniendo los trozos en
+  orden y descifrando; borrar la entrada borra también sus trozos.
+- Compatibilidad: los archivos ya subidos en un solo mensaje
+  (WDF2, claro o WDF1 antiguo) se siguen leyendo igual.
+
+Autor: Ángel.

@@ -32,16 +32,16 @@ data class TelegramUploadResult(
 )
 
 // Subida a Telegram como en wdFotos: cuenta cliente (TDLib, hasta
-// 2 GB) si la sesión está lista y, si no, Bot API (50 MB). Todo como
-// documento con nombre opaco <24 hex>.bin y sin texto en el pie, la
-// preview pequeña primero y el original después; cifrado por defecto
-// (WDF2 en vídeo y audio nuevos cifrados, troceados en bloques de
-// 1 MiB para poder reproducirlos en streaming; WDF1 en imágenes y
-// previews, como hasta ahora; vídeo/audio sin cifrar se reproduce
-// igual en streaming pidiendo a TDLib rangos de 1 MiB) y
-// registro en el índice local unido a chat+mensaje con su preview
-// interna y el formato/streaming marcados. Un fallo de preview nunca
-// aborta la subida.
+// 2 GB) si la sesión está lista y, si no, Bot API (50 MB por trozo).
+// Troceo real (1.9.2.5): si el archivo supera el tamaño de troceo
+// de ajustes (MB, por defecto 1) se parte y cada trozo se sube como
+// mensaje separado (cifrado con nombre opaco .bin y sin texto, en
+// claro como nombre.part001, .part002…); si no lo supera, un solo
+// archivo como hasta ahora. La preview pequeña va primero; cifrado
+// por defecto (WDF2 en vídeo/audio, WDF1 en el resto) y registro en
+// el índice local con la lista de trozos en orden. El JSON de
+// metadatos nunca se sube a Telegram. Un fallo de preview nunca
+// aborta la subida; un fallo de trozo cancela y limpia lo subido.
 object TelegramService {
 
     private const val MAX_BOT_BYTES = 50L * 1024 * 1024
@@ -132,17 +132,31 @@ object TelegramService {
         val date = iso(item.dateAdded)
         val fingerprint = "${item.name}|$date|${item.sizeBytes}"
         if (skipIfKnown && TelegramIndex.containsFingerprint(fingerprint)) return false
+        if (!item.file.isFile) throw Exception("archivo local no disponible")
+        // Troceo real (1.9.2.5): si el archivo supera el tamaño de
+        // troceo de ajustes (MB, por defecto 1) se parte y cada trozo
+        // se sube como mensaje/archivo separado en el destino. Con
+        // 1 MB y un archivo de 12 MB se ven 12 trozos en el canal,
+        // no el archivo completo. Si no lo supera, un solo archivo
+        // como hasta ahora.
+        val chunkMb = TelegramSettings.chunkSizeMb(context)
+        val partSizes = TelegramChunking.partSizes(item.sizeBytes, chunkMb)
+        val multipart = partSizes.size > 1
         val maxBytes = if (client) TdTelegram.MAX_FILE_BYTES else MAX_BOT_BYTES
-        if (item.sizeBytes > maxBytes) {
-            throw Exception("archivo mayor de ${if (client) "2 GB" else "50 MB (bot)"}")
+        if (partSizes.max() + 1024 * 1024 > maxBytes) {
+            throw Exception(
+                "trozo de $chunkMb MB mayor que el límite de " +
+                    "${if (client) "2 GB" else "50 MB (bot)"}: " +
+                    "reduce el tamaño de troceo en Ajustes → Telegram"
+            )
         }
         val cacheDir = File(context.cacheDir, "telegram_upload").apply { mkdirs() }
-        val remoteName = TelegramSettings.opaqueName()
         val previewRemoteName = TelegramSettings.opaqueName()
-        val originalFile = File(cacheDir, remoteName)
         val previewFile = File(cacheDir, previewRemoteName)
         var previewSent: TelegramSent? = null
         var previewJpeg: ByteArray? = null
+        val sentParts = mutableListOf<TelegramPart>()
+        var sentChatId: Long? = null
         try {
             // 1) Preview pequeña desde el archivo verificado.
             previewJpeg = makePreview(context, item)
@@ -156,6 +170,7 @@ object TelegramService {
                     previewSent = sendPayload(
                         context, client, payload, previewFile, previewRemoteName
                     )
+                    if (client) sentChatId = previewSent.chatId
                 } catch (e: Exception) {
                     TelegramIndex.recordError(
                         "Preview de «${item.name}» no subida: ${e.message}"
@@ -163,62 +178,97 @@ object TelegramService {
                     previewSent = null
                 }
             }
-            // 2) Original como documento opaco. Vídeo y audio nuevos
-            // cifrados van troceados en WDF2 (bloques de 1 MiB,
-            // streaming con seek); sin cifrar se suben en claro y se
-            // reproducen en streaming por rangos de 1 MiB de TDLib,
-            // sin descargar el archivo entero. El resto sigue en
-            // WDF1 como en wdFotos.
+            // 2) Trozo a trozo. Cifrado: cada trozo con nombre opaco
+            // .bin y sin texto (vídeo/audio en WDF2 para streaming,
+            // resto en WDF1). En claro y partido: nombre.mp4.part001,
+            // .part002… para que en el canal se vea el troceo. En
+            // claro sin partir: como hasta ahora.
             val media = isVideoOrAudio(item)
-            val useWdf2 = encrypt && media
-            if (!item.file.isFile) throw Exception("archivo local no disponible")
-            val input = item.file.inputStream()
-            var copied = 0L
-            input.use { stream ->
-                originalFile.outputStream().use { out ->
-                    if (useWdf2) {
-                        val counting = CountingInputStream(stream) { copied += it }
-                        WdfCrypto.encryptStreamV2(
-                            counting, out, password, item.sizeBytes
-                        )
-                    } else if (encrypt) {
-                        // Se cuenta lo leído envolviendo el flujo.
-                        val counting = CountingInputStream(stream) { copied += it }
-                        WdfCrypto.encryptStream(counting, out, password)
-                    } else {
-                        val buffer = ByteArray(256 * 1024)
-                        while (true) {
-                            val n = stream.read(buffer)
-                            if (n < 0) break
-                            out.write(buffer, 0, n)
-                            copied += n
+            var offset = 0L
+            for ((index, partSize) in partSizes.withIndex()) {
+                val remoteName = when {
+                    encrypt -> TelegramSettings.opaqueName()
+                    multipart -> TelegramChunking.partName(
+                        item.name, index, partSizes.size
+                    )
+                    else -> TelegramSettings.opaqueName()
+                }
+                val partFile = File(cacheDir, remoteName)
+                try {
+                    var copied = 0L
+                    item.file.inputStream().use { raw ->
+                        skipFully(raw, offset)
+                        val bounded = BoundedInputStream(raw, partSize)
+                        val counting = CountingInputStream(bounded) { copied += it }
+                        partFile.outputStream().use { out ->
+                            when {
+                                encrypt && media -> WdfCrypto.encryptStreamV2(
+                                    counting, out, password, partSize
+                                )
+                                encrypt -> WdfCrypto.encryptStream(
+                                    counting, out, password
+                                )
+                                else -> counting.copyTo(out, 256 * 1024)
+                            }
                         }
                     }
+                    if (copied != partSize) {
+                        throw Exception(
+                            "el trozo leído ($copied bytes) no coincide con " +
+                                "el esperado ($partSize bytes); no se sube"
+                        )
+                    }
+                    if (partFile.length() > maxBytes) {
+                        throw Exception(
+                            "trozo mayor de ${if (client) "2 GB" else "50 MB (bot)"}"
+                        )
+                    }
+                    val sent = if (client) {
+                        TdTelegram.sendDocument(
+                            context, partFile,
+                            TelegramSettings.targetChatId(context),
+                            TelegramSettings.topicId(context)
+                        )
+                    } else {
+                        botSendDocument(context, partFile, remoteName)
+                    }
+                    if (client) sentChatId = sent.chatId
+                    sentParts.add(
+                        TelegramPart(
+                            messageId = sent.messageId,
+                            fileId = sent.fileId,
+                            fileUniqueId = sent.fileUniqueId,
+                            remoteName = remoteName,
+                            size = partSize,
+                            remoteSize = partFile.length(),
+                            format = when {
+                                encrypt && media -> "WDF2"
+                                encrypt -> "WDF1"
+                                else -> null
+                            }
+                        )
+                    )
+                } catch (e: Exception) {
+                    // Sin ficha fantasma: se borran los trozos y la
+                    // preview ya subidos y se informa del trozo que
+                    // falló; la entrada no entra en el índice.
+                    cleanupSent(context, client, sentChatId, sentParts, previewSent)
+                    throw Exception(
+                        "trozo ${index + 1} de ${partSizes.size}: ${e.message}; " +
+                            "subida cancelada y trozos ya subidos borrados"
+                    )
+                } finally {
+                    partFile.delete()
                 }
+                offset += partSize
             }
-            if (item.sizeBytes > 0 && copied != item.sizeBytes) {
-                throw Exception(
-                    "el archivo leído ($copied bytes) no coincide con el " +
-                        "seleccionado (${item.sizeBytes} bytes); no se sube"
-                )
-            }
-            if (originalFile.length() > maxBytes) {
-                throw Exception("archivo mayor de ${if (client) "2 GB" else "50 MB (bot)"}")
-            }
-            val sent = if (client) {
-                TdTelegram.sendDocument(
-                    context, originalFile,
-                    TelegramSettings.targetChatId(context),
-                    TelegramSettings.topicId(context)
-                )
-            } else {
-                botSendDocument(context, originalFile, remoteName)
-            }
-            // 3) Registro en el índice aunque la preview fallara.
-            val chatId = if (client) sent.chatId else null
+            // 3) Registro en el índice aunque la preview fallara, con
+            // la lista de trozos en orden si se subió partido.
+            val first = sentParts.first()
+            val chatId = if (client) sentChatId else null
             val thumbFile = if (previewJpeg != null && chatId != null) {
                 try {
-                    TelegramIndex.savePreview(context, chatId, sent.messageId, previewJpeg)
+                    TelegramIndex.savePreview(context, chatId, first.messageId, previewJpeg)
                 } catch (e: Exception) {
                     null
                 }
@@ -239,29 +289,90 @@ object TelegramService {
                     topicId = TelegramSettings.topicId(context),
                     size = item.sizeBytes,
                     mimeType = item.mimeType,
-                    originalMessageId = sent.messageId,
-                    originalFileId = sent.fileId,
-                    originalFileUniqueId = sent.fileUniqueId,
+                    originalMessageId = first.messageId,
+                    originalFileId = first.fileId,
+                    originalFileUniqueId = first.fileUniqueId,
                     previewMessageId = previewSent?.messageId,
                     previewFileId = previewSent?.fileId,
-                    remoteName = remoteName,
+                    remoteName = first.remoteName,
                     chatId = chatId,
                     chatTitle = TelegramSettings.targetChatTitle(context)
                         .takeIf { it.isNotEmpty() },
                     thumbFile = thumbFile,
                     viaClient = client,
                     format = when {
-                        useWdf2 -> "WDF2"
+                        multipart -> "PARTS"
+                        encrypt && media -> "WDF2"
                         encrypt -> "WDF1"
                         else -> null
                     },
-                    streaming = media
+                    streaming = media,
+                    parts = if (multipart) sentParts.toList() else emptyList(),
+                    partSizeMb = if (multipart) chunkMb else null
                 )
             )
             return true
         } finally {
-            originalFile.delete()
             previewFile.delete()
+        }
+    }
+
+    private fun skipFully(input: java.io.InputStream, bytes: Long) {
+        var remaining = bytes
+        while (remaining > 0) {
+            val skipped = input.skip(remaining)
+            if (skipped <= 0) {
+                if (input.read() < 0) throw Exception("archivo truncado al trocear")
+                remaining--
+            } else {
+                remaining -= skipped
+            }
+        }
+    }
+
+    // Lee como máximo [limit] bytes: el trozo exacto del archivo.
+    private class BoundedInputStream(
+        private val inner: java.io.InputStream,
+        private var remaining: Long
+    ) : java.io.InputStream() {
+        override fun read(): Int {
+            if (remaining <= 0) return -1
+            val value = inner.read()
+            if (value >= 0) remaining--
+            return value
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (remaining <= 0) return -1
+            val wanted = minOf(length.toLong(), remaining).toInt()
+            val n = inner.read(buffer, offset, wanted)
+            if (n > 0) remaining -= n
+            return n
+        }
+    }
+
+    // Limpieza tras un fallo a mitad de subida partida: borra de
+    // Telegram los trozos y la preview ya enviados, sin dejar una
+    // entrada reproducible a medias en el índice.
+    private fun cleanupSent(
+        context: Context,
+        client: Boolean,
+        chatId: Long?,
+        parts: List<TelegramPart>,
+        previewSent: TelegramSent?
+    ) {
+        val ids = (parts.map { it.messageId } +
+            listOfNotNull(previewSent?.messageId)).filter { it != 0L }
+        if (ids.isEmpty()) return
+        val effectiveChat = chatId ?: TelegramSettings.botChatId(context)
+            .toLongOrNull() ?: 0L
+        if (effectiveChat == 0L) return
+        try {
+            deleteMessageIds(context, effectiveChat, ids, fromBot = !client)
+        } catch (e: Exception) {
+            TelegramIndex.recordError(
+                "No se pudieron borrar los trozos ya subidos: ${e.message}"
+            )
         }
     }
 
@@ -392,62 +503,71 @@ object TelegramService {
         )
     }
 
-    // Borrado de una entrada como en pho: mensaje original y preview,
+    // Borrado de una entrada como en pho: trozos (si va partido),
+    // mensaje original y preview,
     // por la vía que la subió primero y la otra de respaldo (ids del
     // bot convertidos <<20 para TDLib). La entrada local se retira
     // siempre; devuelve false si Telegram no confirmó el borrado.
+    // Borra mensajes de Telegram por la vía que los subió primero y
+    // la otra de respaldo (ids del bot convertidos <<20 para TDLib).
+    private fun deleteMessageIds(
+        context: Context, chatId: Long, ids: List<Long>, fromBot: Boolean
+    ): Boolean {
+        if (ids.isEmpty() || chatId == 0L) return ids.isEmpty()
+        fun viaBot(): Boolean {
+            val token = TelegramSettings.botToken(context)
+            if (token.isEmpty()) return false
+            var ok = true
+            for (id in ids) {
+                try {
+                    val url = URL(
+                        "https://api.telegram.org/bot$token/deleteMessage" +
+                            "?chat_id=$chatId&message_id=$id"
+                    )
+                    val connection = url.openConnection() as HttpURLConnection
+                    connection.connectTimeout = 30_000
+                    connection.readTimeout = 30_000
+                    val body = try {
+                        connection.inputStream.bufferedReader().readText()
+                    } catch (e: Exception) {
+                        connection.errorStream?.bufferedReader()?.readText() ?: ""
+                    }
+                    if (!JSONObject(body).optBoolean("ok")) ok = false
+                } catch (e: Exception) {
+                    ok = false
+                }
+            }
+            return ok
+        }
+        fun viaClient(shift: Boolean): Boolean {
+            if (!TelegramSettings.clientConfigured(context)) return false
+            return try {
+                if (!TdTelegram.ensureAuthorized(context)) return false
+                val tdIds = ids.map { if (shift) it shl 20 else it }
+                    .toLongArray()
+                TdTelegram.deleteMessages(chatId, tdIds)
+                true
+            } catch (e: Exception) {
+                false
+            }
+        }
+        return if (fromBot) {
+            viaBot() || viaClient(shift = true) || viaClient(shift = false)
+        } else {
+            viaClient(shift = false) || viaBot()
+        }
+    }
+
     fun deleteEntry(context: Context, entry: TelegramEntry): Boolean {
         val chatId = entry.chatId ?: TelegramSettings.botChatId(context)
             .toLongOrNull() ?: 0L
-        val ids = listOfNotNull(entry.originalMessageId, entry.previewMessageId)
-            .filter { it != 0L }
-        var confirmed = ids.isEmpty()
-        if (ids.isNotEmpty() && chatId != 0L) {
-            val fromBot = entry.viaClient == false ||
-                (entry.viaClient == null && entry.chatTitle == null)
-            fun viaBot(): Boolean {
-                val token = TelegramSettings.botToken(context)
-                if (token.isEmpty()) return false
-                var ok = true
-                for (id in ids) {
-                    try {
-                        val url = URL(
-                            "https://api.telegram.org/bot$token/deleteMessage" +
-                                "?chat_id=$chatId&message_id=$id"
-                        )
-                        val connection = url.openConnection() as HttpURLConnection
-                        connection.connectTimeout = 30_000
-                        connection.readTimeout = 30_000
-                        val body = try {
-                            connection.inputStream.bufferedReader().readText()
-                        } catch (e: Exception) {
-                            connection.errorStream?.bufferedReader()?.readText() ?: ""
-                        }
-                        if (!JSONObject(body).optBoolean("ok")) ok = false
-                    } catch (e: Exception) {
-                        ok = false
-                    }
-                }
-                return ok
-            }
-            fun viaClient(shift: Boolean): Boolean {
-                if (!TelegramSettings.clientConfigured(context)) return false
-                return try {
-                    if (!TdTelegram.ensureAuthorized(context)) return false
-                    val tdIds = ids.map { if (shift) it shl 20 else it }
-                        .toLongArray()
-                    TdTelegram.deleteMessages(chatId, tdIds)
-                    true
-                } catch (e: Exception) {
-                    false
-                }
-            }
-            confirmed = if (fromBot) {
-                viaBot() || viaClient(shift = true) || viaClient(shift = false)
-            } else {
-                viaClient(shift = false) || viaBot()
-            }
-        }
+        val ids = (entry.parts.map { it.messageId } +
+            listOfNotNull(entry.originalMessageId, entry.previewMessageId))
+            .filter { it != 0L }.distinct()
+        val fromBot = entry.viaClient == false ||
+            (entry.viaClient == null && entry.chatTitle == null)
+        val confirmed = ids.isEmpty() || (chatId != 0L &&
+            deleteMessageIds(context, chatId, ids, fromBot))
         TelegramIndex.remove(context, entry.key)
         return confirmed
     }
@@ -483,12 +603,19 @@ object TelegramService {
         // Entradas del bot: su message_id es de la Bot API; en TDLib va
         // desplazado <<20.
         val tdMessageId = if (entry.viaClient == false) messageId shl 20 else messageId
-        val path = TdTelegram.downloadMessageFile(
-            entry.chatId ?: 0L, tdMessageId, onProgress
-        )
-        val downloaded = File(path)
-        if (!downloaded.isFile || downloaded.length() == 0L) {
-            throw Exception("Telegram: el archivo descargado no está en el dispositivo; inténtalo de nuevo.")
+        // Partido en trozos: no se descarga «el original» (sería solo
+        // el primer trozo); se reconstruye uniendo los trozos abajo.
+        val downloaded = if (entry.isMultipart) {
+            File(context.cacheDir, "telegram_multipart_placeholder")
+        } else {
+            val path = TdTelegram.downloadMessageFile(
+                entry.chatId ?: 0L, tdMessageId, onProgress
+            )
+            File(path).also {
+                if (!it.isFile || it.length() == 0L) {
+                    throw Exception("Telegram: el archivo descargado no está en el dispositivo; inténtalo de nuevo.")
+                }
+            }
         }
         val outDir = File(context.cacheDir, "telegram_open").apply { mkdirs() }
         // Nombre único por mensaje y con la extensión real: si el
@@ -514,6 +641,11 @@ object TelegramService {
             safeName = safeName.substringBeforeLast('.', safeName) + "." + wantedExt
         }
         val outFile = File(outDir, "${messageId}_$safeName")
+        if (entry.isMultipart) {
+            downloadParts(context, entry, outFile, onProgress)
+            ensurePreviewFromDownloaded(context, entry, outFile)
+            return outFile
+        }
         val head = WdfCrypto.head(downloaded)
         val detectedFormat = when {
             WdfCrypto.isWdf2(head) -> "WDF2"
@@ -553,6 +685,70 @@ object TelegramService {
         return outFile
     }
 
+
+    // Reconstruye el archivo original uniendo los trozos en orden,
+    // descifrando cada uno si va cifrado (WDF2/WDF1 por su cabecera).
+    private fun downloadParts(
+        context: Context,
+        entry: TelegramEntry,
+        outFile: File,
+        onProgress: (Long, Long) -> Unit
+    ) {
+        val password = TelegramSettings.encryptionPassword(context)
+        var done = 0L
+        outFile.outputStream().use { out ->
+            for ((index, part) in entry.parts.withIndex()) {
+                val tdId = if (entry.viaClient == false) {
+                    part.messageId shl 20
+                } else {
+                    part.messageId
+                }
+                val path = TdTelegram.downloadMessageFile(
+                    entry.chatId ?: 0L, tdId
+                ) { downloadedBytes, _ ->
+                    onProgress(done + downloadedBytes, entry.size)
+                }
+                val partFile = File(path)
+                if (!partFile.isFile || partFile.length() == 0L) {
+                    throw Exception(
+                        "Telegram: el trozo ${index + 1} de " +
+                            "${entry.parts.size} no se descargó"
+                    )
+                }
+                val head = WdfCrypto.head(partFile)
+                val before = done
+                partFile.inputStream().use { input ->
+                    when {
+                        WdfCrypto.isWdf2(head) -> {
+                            if (password.isEmpty()) throw Exception(
+                                "Archivo cifrado sin contraseña en Ajustes → Telegram."
+                            )
+                            WdfCrypto.decryptStreamV2(
+                                input, out, password, partFile.length()
+                            )
+                        }
+                        WdfCrypto.isWdf1(head) -> {
+                            if (password.isEmpty()) throw Exception(
+                                "Archivo cifrado sin contraseña en Ajustes → Telegram."
+                            )
+                            WdfCrypto.decryptStream(input, out, password)
+                        }
+                        else -> input.copyTo(out, 256 * 1024)
+                    }
+                }
+                done = before + part.size
+                onProgress(done, entry.size)
+            }
+        }
+        if (!outFile.isFile || outFile.length() == 0L ||
+            (entry.size > 0 && outFile.length() != entry.size)
+        ) {
+            throw Exception(
+                "Telegram: el archivo reconstruido no coincide con el " +
+                    "tamaño del índice (${outFile.length()} de ${entry.size})"
+            )
+        }
+    }
 
     // Crea y guarda la preview de una entrada de Telegram a partir
     // del archivo descargado (imagen o fotograma del vídeo), solo si
@@ -621,6 +817,7 @@ object TelegramService {
             TelegramIndex.load(context)
             val current = TelegramIndex.entries.firstOrNull { it.key == entry.key }
                 ?: return
+            if (current.isMultipart) return
             val streaming = format == "WDF2"
             if (current.format != format || current.streaming != streaming) {
                 TelegramIndex.upsert(
@@ -646,11 +843,23 @@ object TelegramService {
         if (!useClient(context)) {
             throw Exception("Sesión de Telegram no iniciada: Ajustes → Telegram.")
         }
+        val chatId = entry.chatId ?: TelegramSettings.botChatId(context)
+            .toLongOrNull() ?: 0L
+        if (entry.isMultipart) {
+            // Partido en trozos: lector multiparte que pide a cada
+            // trozo solo el rango que toca, con seek cruzando trozos.
+            val plainSize = if (entry.size > 0) entry.size
+                else entry.parts.sumOf { it.size }
+            if (plainSize <= 0) {
+                throw Exception("Telegram: no se conoce el tamaño del archivo.")
+            }
+            return MultiPartTelegramStreamReader(entry.parts, plainSize) { part ->
+                openPartStream(context, entry, chatId, part)
+            }
+        }
         val messageId = entry.originalMessageId
             ?: throw Exception("La entrada no tiene mensaje de Telegram.")
         val tdMessageId = if (entry.viaClient == false) messageId shl 20 else messageId
-        val chatId = entry.chatId ?: TelegramSettings.botChatId(context)
-            .toLongOrNull() ?: 0L
         val ref = TdTelegram.messageFileRef(chatId, tdMessageId)
         if (ref.size <= 0) {
             throw Exception("Telegram: no se conoce el tamaño del archivo.")
@@ -687,6 +896,40 @@ object TelegramService {
         }
     }
 
+    // Lector de un trozo suelto: WDF2 descifrando por bloques o en
+    // claro por rangos, según su cabecera.
+    private fun openPartStream(
+        context: Context, entry: TelegramEntry, chatId: Long, part: TelegramPart
+    ): TelegramStreamReader {
+        val tdId = if (entry.viaClient == false) part.messageId shl 20
+            else part.messageId
+        val ref = TdTelegram.messageFileRef(chatId, tdId)
+        if (ref.size <= 0) {
+            throw Exception("Telegram: no se conoce el tamaño de un trozo.")
+        }
+        val headLength = minOf(
+            WdfCrypto.WDF2_HEADER_SIZE.toLong(), ref.size
+        ).toInt()
+        val head = TdTelegram.downloadFileRange(
+            ref.fileId, 0, headLength, timeoutMs = 60_000
+        )
+        return when {
+            WdfCrypto.isWdf2(head) -> {
+                val password = TelegramSettings.encryptionPassword(context)
+                if (password.isEmpty()) {
+                    throw Exception(
+                        "Archivo cifrado sin contraseña en Ajustes → Telegram."
+                    )
+                }
+                Wdf2StreamReader(ref.fileId, ref.size, password, head)
+            }
+            WdfCrypto.isWdf1(head) -> throw Wdf2StreamReader.NotWdf2Exception(
+                "Un trozo es WDF1; se descarga completo reconstruyendo."
+            )
+            else -> PlainTelegramStreamReader(ref.fileId, ref.size)
+        }
+    }
+
     // Marca una entrada en claro como reproducible en streaming por
     // rangos de 1 MiB, corrigiendo el índice si venía de otro sitio.
     private fun markPlainStreaming(context: Context, entry: TelegramEntry) {
@@ -694,8 +937,8 @@ object TelegramService {
             TelegramIndex.load(context)
             val current = TelegramIndex.entries.firstOrNull { it.key == entry.key }
                 ?: return
-            if (current.encrypted || current.format != null ||
-                !current.streaming
+            if (!current.isMultipart && (current.encrypted ||
+                    current.format != null || !current.streaming)
             ) {
                 TelegramIndex.upsert(
                     context,
@@ -753,8 +996,15 @@ object TelegramService {
                 from = batch.last().messageId
                 if (batch.size < 100) break
             }
+            val knownIds = TelegramIndex.entries.flatMap { entry ->
+                entry.parts.map { it.messageId } +
+                    listOfNotNull(entry.originalMessageId, entry.previewMessageId)
+            }.toSet()
             val candidates = all
-                .filter { it.isPhoto || opaquePattern.matches(it.fileName) }
+                .filter {
+                    (it.isPhoto || opaquePattern.matches(it.fileName)) &&
+                        it.messageId !in knownIds
+                }
                 .sortedBy { it.messageId }
             var i = 0
             while (i < candidates.size) {

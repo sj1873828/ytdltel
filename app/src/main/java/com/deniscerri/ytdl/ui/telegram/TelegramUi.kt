@@ -314,7 +314,8 @@ class TelegramFragment : Fragment() {
         MaterialAlertDialogBuilder(requireContext())
             .setTitle("Eliminar de Telegram")
             .setMessage(
-                "Se borran el mensaje original y su preview en Telegram " +
+                "Se borran los trozos (si va partido), el mensaje original " +
+                    "y su preview en Telegram " +
                     "y la entrada del índice local: ${entry.name}"
             )
             .setNegativeButton("Cancelar", null)
@@ -454,6 +455,7 @@ class TelegramSettingsActivity : AppCompatActivity() {
     private lateinit var topic: EditText
     private lateinit var encryptionPassword: EditText
     private lateinit var encryptCheck: CheckBox
+    private lateinit var chunkSize: EditText
 
     private val exportLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -553,6 +555,29 @@ class TelegramSettingsActivity : AppCompatActivity() {
             TelegramSettings.saveEncryptionPassword(this, encryptionPassword.text.toString())
             TelegramSettings.saveEncryptByDefault(this, encryptCheck.isChecked)
             toast("Cifrado guardado")
+        }
+
+        header("Troceo al subir a Telegram")
+        root.addView(TextView(this).apply {
+            text = "Si el archivo supera este tamaño se sube partido en " +
+                "trozos de ese tamaño, cada uno como mensaje separado " +
+                "en el destino. Por defecto 1 MB: un archivo de 12 MB " +
+                "se sube en 12 trozos. Si pones 10 serán trozos de " +
+                "10 MB, si pones 100, de 100 MB."
+        })
+        chunkSize = field(
+            "Tamaño de troceo (MB)", TelegramSettings.chunkSizeMb(this).toString()
+        ).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        button("Guardar troceo") {
+            val value = chunkSize.text.toString().trim().toIntOrNull()
+            if (value == null || !TelegramSettings.saveChunkSizeMb(this, value)) {
+                chunkSize.setText(TelegramSettings.chunkSizeMb(this).toString())
+                toast("Tamaño de troceo no válido: entre 1 y 1900 MB")
+            } else {
+                toast("Troceo guardado: trozos de $value MB")
+            }
         }
 
         header("Copia .wdfotos (compatible con wdFotos)")
@@ -699,6 +724,7 @@ class TelegramSettingsActivity : AppCompatActivity() {
                     botChat.setText(TelegramSettings.botChatId(this))
                     encryptionPassword.setText(TelegramSettings.encryptionPassword(this))
                     encryptCheck.isChecked = TelegramSettings.encryptByDefault(this)
+                    chunkSize.setText(TelegramSettings.chunkSizeMb(this).toString())
                     toast("Copia importada: Telegram rellenado")
                     updateStatus()
                 }
