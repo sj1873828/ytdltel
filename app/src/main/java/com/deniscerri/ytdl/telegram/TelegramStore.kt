@@ -471,6 +471,7 @@ object TelegramIndex {
         save(context)
         if (entry != null) {
             try { previewFile(context, entry)?.delete() } catch (e: Exception) { }
+            try { coverNormalFile(context, entry)?.delete() } catch (e: Exception) { }
         }
     }
 
@@ -495,6 +496,25 @@ object TelegramIndex {
         val name = "tg_${chatId}_$messageId.jpg"
         File(previewsDir(context), name).writeBytes(jpeg)
         return name
+    }
+
+    // Portada normal (~720 px) de la ficha wdcat, guardada en local
+    // para el modo Tarjeta (previsualización a todo el ancho). La
+    // pequeña sigue siendo la preview de Lista/Galería.
+    private fun coverNormalName(entry: TelegramEntry): String =
+        "tg_cover_${entry.key.hashCode().toUInt().toString(16)}.webp"
+
+    fun coverNormalFile(context: Context, entry: TelegramEntry): File? {
+        val file = File(previewsDir(context), coverNormalName(entry))
+        return if (file.exists() && file.length() > 0) file else null
+    }
+
+    fun saveCoverNormal(context: Context, entry: TelegramEntry, bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        try {
+            File(previewsDir(context), coverNormalName(entry)).writeBytes(bytes)
+        } catch (e: Exception) {
+        }
     }
 
     @Synchronized

@@ -394,4 +394,29 @@ Para que videotel u otra aplicación lo implemente igual:
   tocar una, reproduce desde los mensajes de `parts` en orden
   (streaming por rangos, descifrando cada trozo según su formato).
 
+### 1.9.2.7
+
+- **Tres modos de vista en la pestaña Telegram**, con selector
+  «Vista: …» y elección guardada: **Lista** (filas, lo que antes se
+  llamaba «Galería»), **Galería** (rejilla de tres, lo que antes se
+  llamaba «Tarjetas») y **Tarjeta** (nuevo: una ficha por fila con
+  la previsualización ocupando todo el ancho de la pantalla en
+  16:9, como las viñetas de YouTube en el móvil, con el título
+  debajo y duración/tipo si constan). Tarjeta usa la portada
+  normal de wdcat (~720 px, guardada también en local al subir o
+  al sincronizar el catálogo) y, si no está, la pequeña/preview.
+  La preferencia anterior se migra: quien tenía «Galería» sigue
+  viendo lo mismo en Lista y quien tenía «Tarjetas», en Galería.
+  Multiselección, filtros, búsqueda, streaming, wdcat y borrado
+  funcionan igual en los tres modos.
+- **Botón «Subir» en la pestaña Telegram**, junto a «Seleccionar»:
+  abre el selector de archivos del sistema para elegir cualquier
+  tipo de archivo (vídeo, imagen, audio o lo que sea, varios a la
+  vez si el selector lo permite) y lo sube con el mismo flujo que
+  «Subir a Telegram» desde Descargas: destino y cifrado
+  configurados, troceo según el ajuste, preview, ficha en el
+  índice y en wdcat con sus portadas, con progreso y errores
+  visibles. Si Telegram no está configurado, avisa y ofrece ir a
+  Más → Ajustes de Telegram. El flujo desde Descargas se mantiene.
+
 Autor: Ángel.

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -52,7 +53,8 @@ import com.google.android.material.chip.ChipGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
 
-// Interfaz Telegram compatible con wdFotos: pestaña con galería/tarjetas,
+// Interfaz Telegram compatible con wdFotos: pestaña con vistas
+// Lista/Galería/Tarjeta y botón «Subir» con selector de archivos,
 // búsqueda por nombre original y etiquetas locales, y ajustes completos
 // con exportar/importar la copia .wdfotos. Las etiquetas y el texto del
 // usuario viven solo en el índice local, nunca en el pie de Telegram.
@@ -154,7 +156,28 @@ class TelegramFragment : Fragment() {
 
     private var filter = "todo"
     private var query = ""
-    private var gridMode = true
+    // Modos de vista (1.9.2.7): Lista = filas como la antigua
+    // «Galería»; Galería = rejilla como las antiguas «Tarjetas»;
+    // Tarjeta = una ficha por fila con la portada a todo el ancho,
+    // como las viñetas de YouTube en el móvil.
+    private var viewMode = MODE_GALERIA
+    private lateinit var viewButton: Button
+    private lateinit var uploadButton: Button
+
+    companion object {
+        const val MODE_LISTA = 0
+        const val MODE_GALERIA = 1
+        const val MODE_TARJETA = 2
+        val MODE_NAMES = listOf("Lista", "Galería", "Tarjeta")
+    }
+
+    // Botón «Subir»: selector del sistema, cualquier tipo de
+    // archivo y varios a la vez si el selector lo permite.
+    private val uploadLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) uploadPicked(uris)
+    }
     private lateinit var recycler: RecyclerView
     private lateinit var emptyText: TextView
     private var shown: List<TelegramEntry> = emptyList()
@@ -173,7 +196,17 @@ class TelegramFragment : Fragment() {
     ): View {
         val ctx = requireContext()
         val prefs = ctx.getSharedPreferences("ytdltel_telegram", 0)
-        gridMode = prefs.getBoolean("tg_grid_mode", true)
+        // Migración: «Galería» antigua (tg_grid_mode=false) pasa a
+        // Lista y «Tarjetas» antigua (true) pasa a Galería, para
+        // seguir viendo lo mismo con el nombre nuevo.
+        viewMode = if (prefs.contains("tg_view_mode")) {
+            prefs.getInt("tg_view_mode", MODE_GALERIA)
+                .coerceIn(MODE_LISTA, MODE_TARJETA)
+        } else if (prefs.getBoolean("tg_grid_mode", true)) {
+            MODE_GALERIA
+        } else {
+            MODE_LISTA
+        }
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 16, 24, 0)
@@ -187,17 +220,26 @@ class TelegramFragment : Fragment() {
                 refresh()
             }
         }
-        val toggle = Button(ctx).apply {
-            text = if (gridMode) "Tarjetas" else "Galería"
+        viewButton = Button(ctx).apply {
+            text = "Vista: ${MODE_NAMES[viewMode]}"
             setOnClickListener {
-                gridMode = !gridMode
-                prefs.edit().putBoolean("tg_grid_mode", gridMode).apply()
-                text = if (gridMode) "Tarjetas" else "Galería"
-                refresh()
+                MaterialAlertDialogBuilder(ctx)
+                    .setTitle("Modo de vista")
+                    .setSingleChoiceItems(
+                        MODE_NAMES.toTypedArray(), viewMode
+                    ) { dialog, which ->
+                        viewMode = which
+                        prefs.edit().putInt("tg_view_mode", viewMode).apply()
+                        text = "Vista: ${MODE_NAMES[viewMode]}"
+                        dialog.dismiss()
+                        refresh()
+                    }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
             }
         }
         searchRow.addView(search)
-        searchRow.addView(toggle)
+        searchRow.addView(viewButton)
         root.addView(searchRow)
 
         val chips = ChipGroup(ctx).apply { isSingleSelection = true }
@@ -246,6 +288,11 @@ class TelegramFragment : Fragment() {
                 refresh()
             }
         }
+        uploadButton = Button(ctx).apply {
+            text = "Subir"
+            setOnClickListener { startUpload() }
+        }
+        selectionRow.addView(uploadButton)
         selectionRow.addView(selectButton)
         selectionRow.addView(selectionCount)
         selectionRow.addView(deleteSelectedButton)
@@ -313,6 +360,10 @@ class TelegramFragment : Fragment() {
         emptyText.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
         if (::selectButton.isInitialized) {
             selectButton.visibility = if (selectionMode) View.GONE else View.VISIBLE
+            if (::uploadButton.isInitialized) {
+                uploadButton.visibility =
+                    if (selectionMode) View.GONE else View.VISIBLE
+            }
             selectionCount.visibility = if (selectionMode) View.VISIBLE else View.GONE
             deleteSelectedButton.visibility =
                 if (selectionMode) View.VISIBLE else View.GONE
@@ -321,12 +372,12 @@ class TelegramFragment : Fragment() {
             selectionCount.text = "${selectedKeys.size} seleccionados"
             deleteSelectedButton.isEnabled = selectedKeys.isNotEmpty()
         }
-        recycler.layoutManager = if (gridMode) {
+        recycler.layoutManager = if (viewMode == MODE_GALERIA) {
             GridLayoutManager(ctx, 3)
         } else {
             LinearLayoutManager(ctx)
         }
-        recycler.adapter = EntryAdapter(shown, gridMode, selectionMode, selectedKeys,
+        recycler.adapter = EntryAdapter(shown, viewMode, selectionMode, selectedKeys,
             onClick = { entry ->
                 if (selectionMode) {
                     if (!selectedKeys.remove(entry.key)) selectedKeys.add(entry.key)
@@ -338,6 +389,136 @@ class TelegramFragment : Fragment() {
             onLongClick = { entry ->
                 if (!selectionMode) entryOptions(entry)
             })
+    }
+
+    // «Subir»: si Telegram no está configurado, aviso claro hacia
+    // ajustes; si lo está, selector de archivos del sistema.
+    private fun startUpload() {
+        val ctx = requireContext()
+        if (!TelegramSettings.configured(ctx)) {
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle("Telegram no está configurado")
+                .setMessage(
+                    "Configura tu cuenta o el bot y el destino en " +
+                        "Más → Ajustes de Telegram para poder subir."
+                )
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Ir a ajustes") { _, _ ->
+                    startActivity(
+                        Intent(ctx, TelegramSettingsActivity::class.java)
+                    )
+                }
+                .show()
+            return
+        }
+        uploadLauncher.launch(arrayOf("*/*"))
+    }
+
+    // Sube lo elegido con el mismo flujo que «Subir a Telegram»
+    // desde Descargas: destino y cifrado configurados, troceo
+    // según ajuste, preview, índice y wdcat con portadas.
+    private fun uploadPicked(uris: List<Uri>) {
+        val activity = requireActivity()
+        Toast.makeText(
+            activity, "Subiendo ${uris.size} a Telegram…", Toast.LENGTH_SHORT
+        ).show()
+        Thread {
+            val tempFiles = mutableListOf<File>()
+            try {
+                val uploads = uris.mapNotNull { uri ->
+                    copyPickedToCache(uri)?.also { tempFiles.add(it.first) }
+                        ?.let { (file, name, mime) ->
+                            TgUploadFile(
+                                file, name,
+                                mime ?: TelegramActions.mimeFor(file, null),
+                                System.currentTimeMillis()
+                            )
+                        }
+                }
+                if (uploads.isEmpty()) {
+                    throw Exception("No se pudo leer ningún archivo elegido")
+                }
+                val result = TelegramService.uploadItems(
+                    activity, uploads, false
+                ) { done, total, _ ->
+                    activity.runOnUiThread {
+                        Toast.makeText(
+                            activity, "Subiendo $done de $total…",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                activity.runOnUiThread {
+                    val base = when {
+                        result.failed > 0 && result.uploaded == 0 ->
+                            "Error al subir: ${result.errors.firstOrNull() ?: ""}"
+                        result.failed > 0 ->
+                            "Subidos ${result.uploaded}; fallaron " +
+                                "${result.failed}: " +
+                                (result.errors.firstOrNull() ?: "")
+                        result.uploaded > 0 ->
+                            "Subidos ${result.uploaded} a Telegram"
+                        else -> "Ya estaba subido a Telegram"
+                    }
+                    val msg = if (result.warnings.isNotEmpty()) {
+                        base + ". " + result.warnings.first()
+                    } else {
+                        base
+                    }
+                    Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                    refresh()
+                }
+            } catch (e: Exception) {
+                activity.runOnUiThread {
+                    Toast.makeText(
+                        activity, "Error al subir: ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } finally {
+                tempFiles.forEach { try { it.delete() } catch (e: Exception) { } }
+            }
+        }.start()
+    }
+
+    // Copia el archivo elegido a caché con su nombre original para
+    // subirlo igual que uno descargado; null si no se puede leer.
+    private fun copyPickedToCache(uri: Uri): Triple<File, String, String?>? {
+        val ctx = requireContext()
+        var name = "archivo"
+        try {
+            ctx.contentResolver.query(
+                uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0)?.takeIf { it.isNotBlank() }
+                        ?.let { name = it }
+                }
+            }
+        } catch (e: Exception) {
+        }
+        val mime = try {
+            ctx.contentResolver.getType(uri)
+        } catch (e: Exception) {
+            null
+        }
+        val dir = File(ctx.cacheDir, "tg_upload").apply { mkdirs() }
+        val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val file = File(dir, "${System.currentTimeMillis()}_$safe")
+        return try {
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            } ?: return null
+            if (file.length() == 0L) {
+                file.delete()
+                null
+            } else {
+                Triple(file, name, mime)
+            }
+        } catch (e: Exception) {
+            try { file.delete() } catch (ignored: Exception) { }
+            null
+        }
     }
 
     private fun openEntry(entry: TelegramEntry) {
@@ -518,35 +699,48 @@ class TelegramFragment : Fragment() {
 
     private inner class EntryAdapter(
         private val items: List<TelegramEntry>,
-        private val grid: Boolean,
+        private val mode: Int,
         private val selecting: Boolean,
         private val selected: Set<String>,
         private val onClick: (TelegramEntry) -> Unit,
         private val onLongClick: (TelegramEntry) -> Unit
     ) : RecyclerView.Adapter<EntryAdapter.Holder>() {
 
-        inner class Holder(val root: LinearLayout, val image: ImageView, val label: TextView) :
-            RecyclerView.ViewHolder(root)
+        inner class Holder(
+            val root: LinearLayout, val image: ImageView, val label: TextView
+        ) : RecyclerView.ViewHolder(root)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
             val ctx = parent.context
+            val card = mode == MODE_TARJETA
             val root = LinearLayout(ctx).apply {
-                orientation = if (grid) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-                setPadding(8, 8, 8, 8)
+                orientation = if (mode == MODE_LISTA) {
+                    LinearLayout.HORIZONTAL
+                } else {
+                    LinearLayout.VERTICAL
+                }
+                setPadding(8, if (card) 16 else 8, 8, if (card) 20 else 8)
                 gravity = Gravity.CENTER_VERTICAL
             }
             val image = ImageView(ctx).apply {
-                layoutParams = if (grid) {
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 260)
-                } else {
-                    LinearLayout.LayoutParams(180, 180)
+                layoutParams = when (mode) {
+                    // Tarjeta: portada a todo el ancho, 16:9 como
+                    // las viñetas de YouTube en el móvil.
+                    MODE_TARJETA -> LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ((ctx.resources.displayMetrics.widthPixels - 64) * 9) / 16
+                    )
+                    MODE_GALERIA -> LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 260
+                    )
+                    else -> LinearLayout.LayoutParams(180, 180)
                 }
                 scaleType = ImageView.ScaleType.CENTER_CROP
             }
             val label = TextView(ctx).apply {
-                maxLines = if (grid) 2 else 3
-                textSize = 12f
-                setPadding(8, 4, 8, 4)
+                maxLines = if (mode == MODE_LISTA) 3 else 2
+                textSize = if (card) 15f else 12f
+                setPadding(8, if (card) 12 else 4, 8, 4)
             }
             root.addView(image)
             root.addView(label)
@@ -555,12 +749,34 @@ class TelegramFragment : Fragment() {
 
         override fun getItemCount(): Int = items.size
 
+        private fun durationText(entry: TelegramEntry): String {
+            val sec = entry.durationSec ?: return ""
+            if (sec <= 0) return ""
+            val h = sec / 3600
+            val m = (sec % 3600) / 60
+            val ss = sec % 60
+            return if (h > 0) {
+                "%d:%02d:%02d".format(h, m, ss)
+            } else {
+                "%d:%02d".format(m, ss)
+            }
+        }
+
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val entry = items[position]
             val ctx = holder.root.context
-            val preview = TelegramIndex.previewFile(ctx, entry)
+            // Tarjeta usa la portada normal de wdcat si está en
+            // local; si no, la pequeña/preview de siempre.
+            val preview = if (mode == MODE_TARJETA) {
+                TelegramIndex.coverNormalFile(ctx, entry)
+                    ?: TelegramIndex.previewFile(ctx, entry)
+            } else {
+                TelegramIndex.previewFile(ctx, entry)
+            }
             if (preview != null) {
-                holder.image.setImageBitmap(BitmapFactory.decodeFile(preview.absolutePath))
+                holder.image.setImageBitmap(
+                    BitmapFactory.decodeFile(preview.absolutePath)
+                )
             } else {
                 holder.image.setImageResource(
                     when {
@@ -570,7 +786,16 @@ class TelegramFragment : Fragment() {
                     }
                 )
             }
+            val type = when {
+                entry.isVideo -> "Vídeo"
+                entry.isAudio -> "Audio"
+                entry.isImage -> "Imagen"
+                else -> "Archivo"
+            }
             val extra = listOf(
+                durationText(entry),
+                if (mode == MODE_TARJETA) type else "",
+                entry.artist ?: "",
                 if (entry.isStreamable) "streaming" else "",
                 entry.tags, entry.userText
             ).filter { it.isNotBlank() }.joinToString(" · ")
@@ -579,7 +804,8 @@ class TelegramFragment : Fragment() {
             } else {
                 ""
             }
-            holder.root.alpha = if (selecting && entry.key !in selected) 0.55f else 1f
+            holder.root.alpha =
+                if (selecting && entry.key !in selected) 0.55f else 1f
             holder.label.text = mark +
                 if (extra.isEmpty()) entry.name else "${entry.name}\n$extra"
             holder.root.setOnClickListener { onClick(entry) }

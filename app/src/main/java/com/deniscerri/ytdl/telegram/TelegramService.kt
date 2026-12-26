@@ -333,6 +333,17 @@ object TelegramService {
             // en la siguiente subida.
             try {
                 val covers = extractCovers(item)
+                // Portada normal también en local, para el modo
+                // Tarjeta a todo el ancho sin descargar wdcat.
+                covers.second?.let { normal ->
+                    try {
+                        TelegramIndex.saveCoverNormal(
+                            context, entry,
+                            Base64.decode(normal, Base64.DEFAULT)
+                        )
+                    } catch (e: Exception) {
+                    }
+                }
                 syncWdcat(context, client) { catalog ->
                     catalog.upsert(
                         Wdcat.entryFrom(
@@ -1359,6 +1370,22 @@ object TelegramService {
                             )
                             merged = merged.copy(thumbFile = thumb)
                         }
+                    }
+                } catch (e: Exception) {
+                }
+            }
+            // Portada normal de la ficha en local para el modo
+            // Tarjeta; si llega nueva, la galería se repinta.
+            if (ficha.coverNormal != null &&
+                TelegramIndex.coverNormalFile(context, merged) == null
+            ) {
+                try {
+                    TelegramIndex.saveCoverNormal(
+                        context, merged,
+                        Base64.decode(ficha.coverNormal, Base64.DEFAULT)
+                    )
+                    if (TelegramIndex.coverNormalFile(context, merged) != null) {
+                        changed++
                     }
                 } catch (e: Exception) {
                 }
