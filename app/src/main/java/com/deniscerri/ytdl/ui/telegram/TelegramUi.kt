@@ -5,6 +5,8 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
@@ -48,6 +50,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import com.deniscerri.ytdl.telegram.WdFotosBackup
+import com.deniscerri.ytdl.telegram.WdcatPlaylist
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -92,6 +95,30 @@ object TelegramActions {
             activity.startActivity(Intent(activity, TelegramSettingsActivity::class.java))
             return
         }
+        val duplicates = TelegramService.findDuplicates(
+            activity, files.map { it.name to it.length() }
+        )
+        if (duplicates.isNotEmpty()) {
+            MaterialAlertDialogBuilder(activity)
+                .setTitle("Puede que ya esté en Telegram")
+                .setMessage(
+                    "Ya hay en el catálogo: " +
+                        duplicates.joinToString(", ") +
+                        " (mismo nombre y tamaño). ¿Subir igualmente?"
+                )
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Subir igualmente") { _, _ ->
+                    doUploadHistoryItem(activity, item, files)
+                }
+                .show()
+            return
+        }
+        doUploadHistoryItem(activity, item, files)
+    }
+
+    private fun doUploadHistoryItem(
+        activity: Activity, item: HistoryItem, files: List<File>
+    ) {
         Toast.makeText(activity, "Subiendo a Telegram…", Toast.LENGTH_SHORT).show()
         Thread {
             try {
@@ -190,6 +217,14 @@ class TelegramFragment : Fragment() {
     private lateinit var deleteSelectedButton: Button
     private lateinit var cancelSelectionButton: Button
     private lateinit var selectionCount: TextView
+    private lateinit var bottomBar: LinearLayout
+    private lateinit var syncButton: Button
+    private lateinit var playlistSelectedButton: Button
+    // Orden y lista activa (1.9.2.7).
+    private var sortKey = "fecha"
+    private var sortAsc = false
+    private var activePlaylistId: String? = null
+    private var activePlaylistName: String = ""
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
@@ -207,74 +242,151 @@ class TelegramFragment : Fragment() {
         } else {
             MODE_LISTA
         }
+        sortKey = prefs.getString("tg_sort_key", "fecha") ?: "fecha"
+        sortAsc = prefs.getBoolean("tg_sort_asc", false)
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 16, 24, 0)
         }
-        val searchRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        // Parte superior: solo el buscador, a todo el ancho. Los
+        // botones van en la barra inferior.
         val search = EditText(ctx).apply {
             hint = "Buscar por nombre, etiqueta o texto"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             doAfterTextChanged {
                 query = it?.toString()?.trim()?.lowercase() ?: ""
                 refresh()
             }
         }
-        viewButton = Button(ctx).apply {
-            text = "Vista: ${MODE_NAMES[viewMode]}"
-            setOnClickListener {
-                MaterialAlertDialogBuilder(ctx)
-                    .setTitle("Modo de vista")
-                    .setSingleChoiceItems(
-                        MODE_NAMES.toTypedArray(), viewMode
-                    ) { dialog, which ->
-                        viewMode = which
-                        prefs.edit().putInt("tg_view_mode", viewMode).apply()
-                        text = "Vista: ${MODE_NAMES[viewMode]}"
-                        dialog.dismiss()
-                        refresh()
-                    }
-                    .setNegativeButton("Cancelar", null)
-                    .show()
-            }
-        }
-        searchRow.addView(search)
-        searchRow.addView(viewButton)
-        root.addView(searchRow)
+        root.addView(search)
 
         val chips = ChipGroup(ctx).apply { isSingleSelection = true }
-        listOf("todo" to "Todo", "imagen" to "Imágenes", "video" to "Vídeos", "audio" to "Audio")
-            .forEach { (key, label) ->
-                val chip = Chip(ctx).apply {
-                    text = label
-                    isCheckable = true
-                    isChecked = key == filter
-                    setOnClickListener {
-                        filter = key
-                        refresh()
-                    }
+        listOf(
+            "todo" to "Todo", "imagen" to "Imágenes",
+            "video" to "Vídeos", "audio" to "Audio",
+            "favoritos" to "★ Favoritos"
+        ).forEach { (key, label) ->
+            val chip = Chip(ctx).apply {
+                text = label
+                isCheckable = true
+                isChecked = key == filter
+                setOnClickListener {
+                    filter = key
+                    refresh()
                 }
-                chips.addView(chip)
             }
+            chips.addView(chip)
+        }
         root.addView(chips)
+
+        // Ordenar, listas y completar portadas.
+        val toolsRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        toolsRow.addView(Button(ctx).apply {
+            text = "Ordenar"
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            setOnClickListener { chooseSort(prefs) }
+        })
+        toolsRow.addView(Button(ctx).apply {
+            text = "Listas"
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            setOnClickListener { showPlaylists() }
+        })
+        toolsRow.addView(Button(ctx).apply {
+            text = "Completar portadas"
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            setOnClickListener { completeCovers() }
+        })
+        root.addView(toolsRow)
+
+        emptyText = TextView(ctx).apply {
+            text = "Sin archivos de Telegram todavía. Sube uno con " +
+                "«Subir», desde Descargas, o importa tu copia " +
+                ".wdfotos en Más → Ajustes de Telegram."
+            setPadding(8, 32, 8, 8)
+        }
+        root.addView(emptyText)
+
+        recycler = RecyclerView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            // Hueco inferior para que la barra no tape contenido.
+            setPadding(0, 0, 0, 24)
+            clipToPadding = false
+        }
+        root.addView(recycler)
+
+        // Barra inferior: Subir, Seleccionar, Vista y Sincronizar;
+        // en multiselección, contador, lista, borrar y cancelar.
+        bottomBar = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 8, 0, 16)
+        }
+        val actionsRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        fun barButton(label: String, action: () -> Unit): Button =
+            Button(ctx).apply {
+                text = label
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+                setOnClickListener { action() }
+            }
+        uploadButton = barButton("Subir") { startUpload() }
+        selectButton = barButton("Seleccionar") {
+            selectionMode = true
+            selectedKeys.clear()
+            refresh()
+        }
+        viewButton = barButton("Vista: ${MODE_NAMES[viewMode]}") {
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle("Modo de vista")
+                .setSingleChoiceItems(
+                    MODE_NAMES.toTypedArray(), viewMode
+                ) { dialog, which ->
+                    viewMode = which
+                    prefs.edit().putInt("tg_view_mode", viewMode).apply()
+                    viewButton.text = "Vista: ${MODE_NAMES[viewMode]}"
+                    dialog.dismiss()
+                    refresh()
+                }
+                .setNegativeButton("Cancelar", null)
+                .show()
+        }
+        syncButton = barButton("Sincronizar") { confirmSyncOpen() }
+        actionsRow.addView(uploadButton)
+        actionsRow.addView(selectButton)
+        actionsRow.addView(viewButton)
+        actionsRow.addView(syncButton)
+        bottomBar.addView(actionsRow)
 
         val selectionRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        selectButton = Button(ctx).apply {
-            text = "Seleccionar"
-            setOnClickListener {
-                selectionMode = true
-                selectedKeys.clear()
-                refresh()
-            }
-        }
         selectionCount = TextView(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
             )
-            setPadding(16, 0, 8, 0)
+            setPadding(8, 0, 8, 0)
+        }
+        playlistSelectedButton = Button(ctx).apply {
+            text = "A lista"
+            setOnClickListener {
+                addToPlaylist(selectedKeys.toList())
+            }
         }
         deleteSelectedButton = Button(ctx).apply {
             text = "Borrar seleccionados"
@@ -288,30 +400,12 @@ class TelegramFragment : Fragment() {
                 refresh()
             }
         }
-        uploadButton = Button(ctx).apply {
-            text = "Subir"
-            setOnClickListener { startUpload() }
-        }
-        selectionRow.addView(uploadButton)
-        selectionRow.addView(selectButton)
         selectionRow.addView(selectionCount)
+        selectionRow.addView(playlistSelectedButton)
         selectionRow.addView(deleteSelectedButton)
         selectionRow.addView(cancelSelectionButton)
-        root.addView(selectionRow)
-
-        emptyText = TextView(ctx).apply {
-            text = "Sin archivos de Telegram todavía. Sube uno desde Descargas o " +
-                "importa tu copia .wdfotos en Más → Ajustes de Telegram."
-            setPadding(8, 32, 8, 8)
-        }
-        root.addView(emptyText)
-
-        recycler = RecyclerView(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-        }
-        root.addView(recycler)
+        bottomBar.addView(selectionRow)
+        root.addView(bottomBar)
         return root
     }
 
@@ -344,33 +438,57 @@ class TelegramFragment : Fragment() {
         if (!::recycler.isInitialized) return
         val ctx = requireContext()
         val all = TelegramIndex.load(ctx)
-        shown = all.filter { entry ->
+        val filtered = all.filter { entry ->
             val typeOk = when (filter) {
                 "imagen" -> entry.isImage
                 "video" -> entry.isVideo
                 "audio" -> entry.isAudio
+                "favoritos" -> entry.favorite
                 else -> true
             }
+            val listOk = activePlaylistId == null ||
+                activePlaylistId in entry.playlists
             val queryOk = query.isEmpty() ||
                 entry.name.lowercase().contains(query) ||
                 entry.tags.lowercase().contains(query) ||
-                entry.userText.lowercase().contains(query)
-            typeOk && queryOk
+                entry.userText.lowercase().contains(query) ||
+                (entry.groupTitle ?: "").lowercase().contains(query)
+            typeOk && listOk && queryOk
+        }
+        shown = when (sortKey) {
+            "titulo" -> filtered.sortedBy { it.name.lowercase() }
+            "duracion" -> filtered.sortedBy { it.durationSec ?: 0L }
+            "tamano" -> filtered.sortedBy { it.size }
+            else -> filtered.sortedBy { it.uploadedAt }
+        }.let { if (sortAsc) it else it.reversed() }
+        if (activePlaylistId != null) {
+            // En una lista manda su orden guardado en wdcat si consta.
+            val order = TelegramService.playlists(ctx)
+                .firstOrNull { it.id == activePlaylistId }?.entryIds
+            if (!order.isNullOrEmpty()) {
+                shown = shown.sortedBy {
+                    order.indexOf(it.key).takeIf { i -> i >= 0 }
+                        ?: Int.MAX_VALUE
+                }
+            }
         }
         emptyText.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
         if (::selectButton.isInitialized) {
-            selectButton.visibility = if (selectionMode) View.GONE else View.VISIBLE
-            if (::uploadButton.isInitialized) {
-                uploadButton.visibility =
-                    if (selectionMode) View.GONE else View.VISIBLE
-            }
-            selectionCount.visibility = if (selectionMode) View.VISIBLE else View.GONE
-            deleteSelectedButton.visibility =
+            val actionsVisibility =
+                if (selectionMode) View.GONE else View.VISIBLE
+            selectButton.visibility = actionsVisibility
+            uploadButton.visibility = actionsVisibility
+            viewButton.visibility = actionsVisibility
+            syncButton.visibility = actionsVisibility
+            val selectionVisibility =
                 if (selectionMode) View.VISIBLE else View.GONE
-            cancelSelectionButton.visibility =
-                if (selectionMode) View.VISIBLE else View.GONE
+            selectionCount.visibility = selectionVisibility
+            playlistSelectedButton.visibility = selectionVisibility
+            deleteSelectedButton.visibility = selectionVisibility
+            cancelSelectionButton.visibility = selectionVisibility
             selectionCount.text = "${selectedKeys.size} seleccionados"
             deleteSelectedButton.isEnabled = selectedKeys.isNotEmpty()
+            playlistSelectedButton.isEnabled = selectedKeys.isNotEmpty()
         }
         recycler.layoutManager = if (viewMode == MODE_GALERIA) {
             GridLayoutManager(ctx, 3)
@@ -389,6 +507,369 @@ class TelegramFragment : Fragment() {
             onLongClick = { entry ->
                 if (!selectionMode) entryOptions(entry)
             })
+    }
+
+
+    private fun chooseSort(prefs: android.content.SharedPreferences) {
+        val options = listOf(
+            "fecha" to "Fecha", "titulo" to "Título",
+            "duracion" to "Duración", "tamano" to "Tamaño"
+        )
+        val labels = options.flatMap { (key, label) ->
+            listOf("$label ↑", "$label ↓")
+        }.toTypedArray()
+        val current = options.indexOfFirst { it.first == sortKey }
+            .coerceAtLeast(0) * 2 + if (sortAsc) 0 else 1
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("Ordenar por")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                sortKey = options[which / 2].first
+                sortAsc = which % 2 == 0
+                prefs.edit().putString("tg_sort_key", sortKey)
+                    .putBoolean("tg_sort_asc", sortAsc).apply()
+                dialog.dismiss()
+                refresh()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun showPlaylists() {
+        val ctx = requireContext()
+        val lists = TelegramService.playlists(ctx)
+        val labels = mutableListOf("Todas", "★ Favoritos")
+        labels.addAll(lists.map { "${it.name} (${it.entryIds.size})" })
+        labels.add("＋ Nueva lista")
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle("Listas de reproducción")
+            .setItems(labels.toTypedArray()) { _, which ->
+                when {
+                    which == 0 -> {
+                        activePlaylistId = null
+                        filter = "todo"
+                        refresh()
+                    }
+                    which == 1 -> {
+                        activePlaylistId = null
+                        filter = "favoritos"
+                        refresh()
+                    }
+                    which == labels.lastIndex -> createPlaylist()
+                    else -> playlistOptions(lists[which - 2])
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun createPlaylist() {
+        val ctx = requireContext()
+        val input = EditText(ctx).apply { hint = "Nombre de la lista" }
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle("Nueva lista")
+            .setView(input)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Crear") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isNotEmpty()) {
+                    Thread {
+                        try {
+                            TelegramService.savePlaylist(
+                                ctx, null, name, emptyList()
+                            )
+                        } catch (e: Exception) {
+                        }
+                        activity?.runOnUiThread { refresh() }
+                    }.start()
+                }
+            }
+            .show()
+    }
+
+    private fun playlistOptions(playlist: WdcatPlaylist) {
+        val ctx = requireContext()
+        val options = arrayOf(
+            "Ver lista", "Reproducir en orden", "Renombrar", "Borrar lista"
+        )
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle(playlist.name)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        activePlaylistId = playlist.id
+                        activePlaylistName = playlist.name
+                        filter = "todo"
+                        refresh()
+                        Toast.makeText(
+                            ctx, "Lista: ${playlist.name}", Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    1 -> playPlaylist(playlist)
+                    2 -> {
+                        val input = EditText(ctx).apply {
+                            setText(playlist.name)
+                        }
+                        MaterialAlertDialogBuilder(ctx)
+                            .setTitle("Renombrar lista")
+                            .setView(input)
+                            .setNegativeButton("Cancelar", null)
+                            .setPositiveButton("Guardar") { _, _ ->
+                                val name = input.text.toString().trim()
+                                if (name.isNotEmpty()) {
+                                    Thread {
+                                        try {
+                                            TelegramService.savePlaylist(
+                                                ctx, playlist, name,
+                                                playlist.entryIds
+                                            )
+                                        } catch (e: Exception) {
+                                        }
+                                        activity?.runOnUiThread { refresh() }
+                                    }.start()
+                                }
+                            }
+                            .show()
+                    }
+                    3 -> {
+                        MaterialAlertDialogBuilder(ctx)
+                            .setTitle("Borrar lista")
+                            .setMessage(
+                                "Se borra la lista «${playlist.name}»; " +
+                                    "los archivos no se borran."
+                            )
+                            .setNegativeButton("Cancelar", null)
+                            .setPositiveButton("Borrar") { _, _ ->
+                                if (activePlaylistId == playlist.id) {
+                                    activePlaylistId = null
+                                }
+                                Thread {
+                                    try {
+                                        TelegramService.deletePlaylist(
+                                            ctx, playlist
+                                        )
+                                    } catch (e: Exception) {
+                                    }
+                                    activity?.runOnUiThread { refresh() }
+                                }.start()
+                            }
+                            .show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun playPlaylist(playlist: WdcatPlaylist) {
+        val all = TelegramIndex.load(requireContext())
+        val queue = playlist.entryIds.mapNotNull { id ->
+            all.firstOrNull { it.key == id && (it.isVideo || it.isAudio) }
+        }
+        if (queue.isEmpty()) {
+            Toast.makeText(
+                requireContext(), "La lista no tiene vídeo/audio",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val intent = Intent(
+            requireContext(), TelegramPlayerActivity::class.java
+        )
+        intent.putExtra(TelegramPlayerActivity.EXTRA_ENTRY_KEY, queue.first().key)
+        intent.putExtra(
+            TelegramPlayerActivity.EXTRA_QUEUE_KEYS,
+            queue.map { it.key }.toTypedArray()
+        )
+        startActivity(intent)
+    }
+
+    private fun addToPlaylist(keys: List<String>) {
+        if (keys.isEmpty()) return
+        val ctx = requireContext()
+        val lists = TelegramService.playlists(ctx)
+        val labels = lists.map { it.name }.toMutableList()
+        labels.add("＋ Nueva lista")
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle("Añadir a lista")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == labels.lastIndex) {
+                    val input = EditText(ctx).apply {
+                        hint = "Nombre de la lista"
+                    }
+                    MaterialAlertDialogBuilder(ctx)
+                        .setTitle("Nueva lista")
+                        .setView(input)
+                        .setNegativeButton("Cancelar", null)
+                        .setPositiveButton("Crear y añadir") { _, _ ->
+                            val name = input.text.toString().trim()
+                            if (name.isNotEmpty()) {
+                                saveToPlaylist(null, name, keys)
+                            }
+                        }
+                        .show()
+                } else {
+                    val playlist = lists[which]
+                    saveToPlaylist(
+                        playlist, playlist.name,
+                        (playlist.entryIds + keys).distinct()
+                    )
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun saveToPlaylist(
+        playlist: WdcatPlaylist?, name: String, keys: List<String>
+    ) {
+        val ctx = requireContext()
+        Thread {
+            try {
+                TelegramService.savePlaylist(ctx, playlist, name, keys)
+                activity?.runOnUiThread {
+                    Toast.makeText(
+                        ctx, "Añadido a «$name»", Toast.LENGTH_SHORT
+                    ).show()
+                    selectionMode = false
+                    selectedKeys.clear()
+                    refresh()
+                }
+            } catch (e: Exception) {
+                activity?.runOnUiThread {
+                    Toast.makeText(
+                        ctx, "Error: ${e.message}", Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun completeCovers() {
+        val activity = requireActivity()
+        Toast.makeText(
+            activity, "Completando portadas…", Toast.LENGTH_SHORT
+        ).show()
+        Thread {
+            try {
+                val (ok, failed) = TelegramService.completeCovers(activity) {
+                        done, total ->
+                    if (total > 0 && done % 5 == 0) {
+                        activity.runOnUiThread {
+                            Toast.makeText(
+                                activity,
+                                "Portadas: $done de $total…",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+                activity.runOnUiThread {
+                    Toast.makeText(
+                        activity,
+                        "Portadas completadas: $ok; sin imagen: $failed",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    refresh()
+                }
+            } catch (e: Exception) {
+                activity.runOnUiThread {
+                    Toast.makeText(
+                        activity, "Error: ${e.message}", Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    // «Sincronizar» en abierto, con la opción de la primera imagen.
+    private fun confirmSyncOpen() {
+        val ctx = requireContext()
+        if (!TelegramSettings.clientConfigured(ctx)) {
+            MaterialAlertDialogBuilder(ctx)
+                .setTitle("Telegram no está configurado")
+                .setMessage(
+                    "Sincronizar en abierto necesita tu cuenta en " +
+                        "Más → Ajustes de Telegram."
+                )
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Ir a ajustes") { _, _ ->
+                    startActivity(
+                        Intent(ctx, TelegramSettingsActivity::class.java)
+                    )
+                }
+                .show()
+            return
+        }
+        val check = CheckBox(ctx).apply {
+            text = "La primera imagen es la portada"
+            isChecked = TelegramSettings.coverFirstSync(ctx)
+            setPadding(48, 24, 48, 8)
+        }
+        val note = TextView(ctx).apply {
+            text = "Recorre el destino y cataloga en wdcat los " +
+                "archivos sin cifrar que aún no estén. Con la opción " +
+                "activada, una imagen agrupa todo lo que viene a " +
+                "continuación (película, capítulos, canciones de un " +
+                "disco, PDFs o ebooks de un libro…) hasta la " +
+                "siguiente imagen-portada."
+            setPadding(48, 8, 48, 8)
+        }
+        val layout = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(check)
+            addView(note)
+        }
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle("Sincronizar en abierto")
+            .setView(layout)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Sincronizar") { _, _ ->
+                val coverFirst = check.isChecked
+                TelegramSettings.saveCoverFirstSync(ctx, coverFirst)
+                val activity = requireActivity()
+                Toast.makeText(
+                    activity, "Sincronizando…", Toast.LENGTH_SHORT
+                ).show()
+                Thread {
+                    try {
+                        val result = TelegramService.syncOpen(
+                            activity, coverFirst
+                        ) { done, total ->
+                            if (total > 0 && done % 20 == 0) {
+                                activity.runOnUiThread {
+                                    Toast.makeText(
+                                        activity,
+                                        "Sincronizando: $done de $total…",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                        activity.runOnUiThread {
+                            Toast.makeText(
+                                activity,
+                                "Añadidos ${result.added} a wdcat" +
+                                    if (result.groups > 0) {
+                                        " en ${result.groups} grupos"
+                                    } else {
+                                        ""
+                                    },
+                                Toast.LENGTH_LONG
+                            ).show()
+                            refresh()
+                        }
+                    } catch (e: Exception) {
+                        activity.runOnUiThread {
+                            Toast.makeText(
+                                activity, "Error al sincronizar: " +
+                                    "${e.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }.start()
+            }
+            .show()
     }
 
     // «Subir»: si Telegram no está configurado, aviso claro hacia
@@ -437,6 +918,42 @@ class TelegramFragment : Fragment() {
                 }
                 if (uploads.isEmpty()) {
                     throw Exception("No se pudo leer ningún archivo elegido")
+                }
+                val duplicates = TelegramService.findDuplicates(
+                    activity, uploads.map { it.name to it.sizeBytes }
+                )
+                if (duplicates.isNotEmpty()) {
+                    val proceed = java.util.concurrent.CountDownLatch(1)
+                    var accepted = false
+                    activity.runOnUiThread {
+                        MaterialAlertDialogBuilder(activity)
+                            .setTitle("Puede que ya esté en Telegram")
+                            .setMessage(
+                                "Ya hay en el catálogo: " +
+                                    duplicates.joinToString(", ") +
+                                    " (mismo nombre y tamaño). " +
+                                    "¿Subir igualmente?"
+                            )
+                            .setNegativeButton("Cancelar") { _, _ ->
+                                proceed.countDown()
+                            }
+                            .setPositiveButton("Subir igualmente") { _, _ ->
+                                accepted = true
+                                proceed.countDown()
+                            }
+                            .setOnCancelListener { proceed.countDown() }
+                            .show()
+                    }
+                    proceed.await()
+                    if (!accepted) {
+                        activity.runOnUiThread {
+                            Toast.makeText(
+                                activity, "Subida cancelada",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        return@Thread
+                    }
                 }
                 val result = TelegramService.uploadItems(
                     activity, uploads, false
@@ -605,8 +1122,15 @@ class TelegramFragment : Fragment() {
     private fun entryOptions(entry: TelegramEntry) {
         val options = mutableListOf<String>()
         if (entry.isVideo || entry.isAudio) options.add("Reproducir")
-        options.add("Descargar completo y abrir")
+        options.add("Descargar")
         options.add("Compartir")
+        options.add("Cambiar título")
+        options.add("Descargar previsualización")
+        options.add(
+            if (entry.favorite) "Quitar de favoritos" else "★ Favorito"
+        )
+        options.add("Añadir a lista")
+        if (entry.groupId != null) options.add("Descargar grupo")
         options.add("Etiquetas y texto")
         options.add("Eliminar de Telegram")
         MaterialAlertDialogBuilder(requireContext())
@@ -614,13 +1138,119 @@ class TelegramFragment : Fragment() {
             .setItems(options.toTypedArray()) { _, which ->
                 when (options[which]) {
                     "Reproducir" -> openEntry(entry)
-                    "Descargar completo y abrir" -> downloadAndOpen(entry, share = false)
+                    // Descargar: reconstruye el original uniendo
+                    // trozos y descifrando, como hasta ahora.
+                    "Descargar" -> downloadAndOpen(entry, share = false)
                     "Compartir" -> downloadAndOpen(entry, share = true)
+                    "Cambiar título" -> renameEntry(entry)
+                    "Descargar previsualización" -> fetchPreview(entry)
+                    "★ Favorito", "Quitar de favoritos" ->
+                        toggleFavorite(entry)
+                    "Añadir a lista" -> addToPlaylist(listOf(entry.key))
+                    "Descargar grupo" -> downloadGroup(entry)
                     "Etiquetas y texto" -> editTags(entry)
                     "Eliminar de Telegram" -> confirmDelete(entry)
                 }
             }
             .show()
+    }
+
+    private fun renameEntry(entry: TelegramEntry) {
+        val ctx = requireContext()
+        val input = EditText(ctx).apply { setText(entry.name) }
+        MaterialAlertDialogBuilder(ctx)
+            .setTitle("Cambiar título")
+            .setMessage(
+                "Solo cambia el título visible en la galería y en " +
+                    "wdcat; el archivo en Telegram no se toca."
+            )
+            .setView(input)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Guardar") { _, _ ->
+                val title = input.text.toString().trim()
+                if (title.isNotEmpty()) {
+                    Thread {
+                        try {
+                            TelegramService.renameEntry(ctx, entry, title)
+                        } catch (e: Exception) {
+                        }
+                        activity?.runOnUiThread { refresh() }
+                    }.start()
+                }
+            }
+            .show()
+    }
+
+    private fun toggleFavorite(entry: TelegramEntry) {
+        val ctx = requireContext()
+        Thread {
+            try {
+                TelegramService.setFavorite(ctx, entry, !entry.favorite)
+            } catch (e: Exception) {
+            }
+            activity?.runOnUiThread { refresh() }
+        }.start()
+    }
+
+    private fun fetchPreview(entry: TelegramEntry) {
+        val activity = requireActivity()
+        Toast.makeText(
+            activity, "Descargando previsualización…", Toast.LENGTH_SHORT
+        ).show()
+        Thread {
+            val ok = try {
+                TelegramService.fetchPreview(activity, entry)
+            } catch (e: Exception) {
+                false
+            }
+            activity.runOnUiThread {
+                Toast.makeText(
+                    activity,
+                    if (ok) {
+                        "Previsualización guardada"
+                    } else {
+                        "No se pudo obtener la previsualización de " +
+                            "«${entry.name}»"
+                    },
+                    Toast.LENGTH_LONG
+                ).show()
+                refresh()
+            }
+        }.start()
+    }
+
+    private fun downloadGroup(entry: TelegramEntry) {
+        val activity = requireActivity()
+        Toast.makeText(
+            activity, "Descargando grupo…", Toast.LENGTH_SHORT
+        ).show()
+        Thread {
+            try {
+                val dir = TelegramService.downloadGroup(activity, entry) {
+                        done, total ->
+                    activity.runOnUiThread {
+                        Toast.makeText(
+                            activity,
+                            "Grupo: $done de $total…",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                activity.runOnUiThread {
+                    Toast.makeText(
+                        activity,
+                        "Grupo descargado en ${dir.absolutePath}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (e: Exception) {
+                activity.runOnUiThread {
+                    Toast.makeText(
+                        activity, "Error: ${e.message}", Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
     }
 
     private fun confirmDelete(entry: TelegramEntry) {
@@ -792,10 +1422,22 @@ class TelegramFragment : Fragment() {
                 entry.isImage -> "Imagen"
                 else -> "Archivo"
             }
+            val progress = if (entry.positionSec > 0 &&
+                (entry.durationSec ?: 0) > 0
+            ) {
+                val total = entry.durationSec ?: 1
+                val filled = ((entry.positionSec * 10) / total)
+                    .toInt().coerceIn(0, 10)
+                "▶ " + "▓".repeat(filled) + "░".repeat(10 - filled)
+            } else {
+                ""
+            }
             val extra = listOf(
                 durationText(entry),
                 if (mode == MODE_TARJETA) type else "",
                 entry.artist ?: "",
+                entry.groupTitle ?: "",
+                progress,
                 if (entry.isStreamable) "streaming" else "",
                 entry.tags, entry.userText
             ).filter { it.isNotBlank() }.joinToString(" · ")
@@ -806,7 +1448,8 @@ class TelegramFragment : Fragment() {
             }
             holder.root.alpha =
                 if (selecting && entry.key !in selected) 0.55f else 1f
-            holder.label.text = mark +
+            val star = if (entry.favorite) "★ " else ""
+            holder.label.text = mark + star +
                 if (extra.isEmpty()) entry.name else "${entry.name}\n$extra"
             holder.root.setOnClickListener { onClick(entry) }
             holder.root.setOnLongClickListener {
@@ -954,6 +1597,49 @@ class TelegramSettingsActivity : AppCompatActivity() {
             } else {
                 toast("Troceo guardado: trozos de $value MB")
             }
+        }
+
+        header("Copia wdcat en WebDAV (opcional)")
+        root.addView(TextView(this).apply {
+            text = "Si rellenas la URL, cada actualización del " +
+                "catálogo guarda también el wdcat.bin cifrado en " +
+                "esa ruta WebDAV. Sin rellenar, no se usa."
+        })
+        val webdavUrl = field(
+            "URL WebDAV (carpeta o …/wdcat.bin)",
+            TelegramSettings.wdcatWebdavUrl(this)
+        )
+        val webdavUser = field(
+            "Usuario WebDAV", TelegramSettings.wdcatWebdavUser(this)
+        )
+        val webdavPassword = field(
+            "Contraseña WebDAV",
+            TelegramSettings.wdcatWebdavPassword(this), password = true
+        )
+        button("Guardar WebDAV de wdcat") {
+            TelegramSettings.saveWdcatWebdav(
+                this, webdavUrl.text.toString(),
+                webdavUser.text.toString(),
+                webdavPassword.text.toString()
+            )
+            toast("WebDAV de wdcat guardado")
+        }
+        button("Restaurar wdcat desde WebDAV") {
+            toast("Restaurando wdcat…")
+            Thread {
+                try {
+                    val changed =
+                        TelegramService.restoreWdcatFromWebdav(this)
+                    runOnUiThread {
+                        toast(
+                            "wdcat restaurado: $changed fichas nuevas"
+                        )
+                        updateStatus()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread { toast("Error: ${e.message}") }
+                }
+            }.start()
         }
 
         header("Copia .wdfotos (compatible con wdFotos)")
@@ -1122,14 +1808,20 @@ class TelegramPlayerActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var fallbackButton: Button
     private var entry: TelegramEntry? = null
+    private var queueKeys: List<String> = emptyList()
+    private var lastSavedPosition = -1L
+    private var lastSaveAt = 0L
 
     companion object {
         const val EXTRA_ENTRY_KEY = "entry_key"
+        const val EXTRA_QUEUE_KEYS = "queue_keys"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val key = intent.getStringExtra(EXTRA_ENTRY_KEY) ?: ""
+        queueKeys = intent.getStringArrayExtra(EXTRA_QUEUE_KEYS)
+            ?.toList() ?: emptyList()
         entry = TelegramIndex.load(this).firstOrNull { it.key == key }
         val current = entry
         if (current == null) {
@@ -1205,6 +1897,35 @@ class TelegramPlayerActivity : AppCompatActivity() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     status.visibility = View.GONE
+                    // Continuar viendo: retoma donde se quedó.
+                    if (entry.positionSec > 5 &&
+                        exoPlayer.currentPosition < 1000
+                    ) {
+                        exoPlayer.seekTo(entry.positionSec * 1000)
+                        status.visibility = View.VISIBLE
+                        status.text = "Continuando donde lo dejaste…"
+                    }
+                }
+                if (playbackState == Player.STATE_ENDED) {
+                    savePositionNow(finished = true)
+                    playNextInQueue()
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!isPlaying) savePositionNow(finished = false)
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                // Guardado periódico moderado durante la reproducción.
+                val now = System.currentTimeMillis()
+                if (now - lastSaveAt > 30_000) {
+                    lastSaveAt = now
+                    savePositionNow(finished = false)
                 }
             }
 
@@ -1217,6 +1938,16 @@ class TelegramPlayerActivity : AppCompatActivity() {
         exoPlayer.setMediaSource(source)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+        // Guardado de posición cada 30 s, sin resubir wdcat a
+        // cada pocos segundos: solo si cambió de verdad.
+        val handler = Handler(Looper.getMainLooper())
+        handler.postDelayed(object : Runnable {
+            override fun run() {
+                if (player == null) return
+                savePositionNow(finished = false)
+                handler.postDelayed(this, 30_000)
+            }
+        }, 30_000)
     }
 
     private fun downloadFull() {
@@ -1240,12 +1971,46 @@ class TelegramPlayerActivity : AppCompatActivity() {
         }.start()
     }
 
+    private fun savePositionNow(finished: Boolean) {
+        val current = entry ?: return
+        val posSec = if (finished) {
+            0L
+        } else {
+            ((player?.currentPosition ?: 0L) / 1000)
+                .takeIf { it > 5 } ?: 0L
+        }
+        if (posSec == lastSavedPosition) return
+        lastSavedPosition = posSec
+        val appContext = applicationContext
+        Thread {
+            try {
+                TelegramService.savePosition(appContext, current, posSec)
+            } catch (e: Exception) {
+            }
+        }.start()
+    }
+
+    private fun playNextInQueue() {
+        val current = entry ?: return
+        val index = queueKeys.indexOf(current.key)
+        val nextKey = queueKeys.getOrNull(index + 1) ?: return
+        val next = TelegramIndex.load(this)
+            .firstOrNull { it.key == nextKey } ?: return
+        val intent = Intent(this, TelegramPlayerActivity::class.java)
+        intent.putExtra(EXTRA_ENTRY_KEY, next.key)
+        intent.putExtra(EXTRA_QUEUE_KEYS, queueKeys.toTypedArray())
+        startActivity(intent)
+        finish()
+    }
+
     override fun onStop() {
+        savePositionNow(finished = false)
         super.onStop()
         player?.playWhenReady = false
     }
 
     override fun onDestroy() {
+        savePositionNow(finished = false)
         player?.release()
         player = null
         super.onDestroy()

@@ -99,6 +99,64 @@ object TelegramSettings {
         prefs(context).edit().remove("tg_wdcat_pending_deletes").apply()
     }
 
+    // Copia wdcat en WebDAV (1.9.2.7): si hay URL configurada, cada
+    // actualización del catálogo guarda también el wdcat.bin cifrado
+    // ahí; sin configurar, no molesta. Contraseña en SecureStore.
+    fun wdcatWebdavUrl(context: Context): String =
+        prefs(context).getString("tg_wdcat_webdav_url", "") ?: ""
+
+    fun wdcatWebdavUser(context: Context): String =
+        prefs(context).getString("tg_wdcat_webdav_user", "") ?: ""
+
+    fun wdcatWebdavPassword(context: Context): String =
+        SecureStore.get(context, "tg_wdcat_webdav_password")
+
+    fun saveWdcatWebdav(
+        context: Context, url: String, user: String, password: String
+    ) {
+        prefs(context).edit()
+            .putString("tg_wdcat_webdav_url", url.trim())
+            .putString("tg_wdcat_webdav_user", user.trim())
+            .apply()
+        SecureStore.put(context, "tg_wdcat_webdav_password", password)
+    }
+
+    // «La primera imagen es la portada» al sincronizar en abierto:
+    // una imagen agrupa los archivos que vienen a continuación.
+    fun coverFirstSync(context: Context): Boolean =
+        prefs(context).getBoolean("tg_cover_first_sync", false)
+
+    fun saveCoverFirstSync(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean("tg_cover_first_sync", value).apply()
+    }
+
+    // Nombres de listas de reproducción cacheados en local (viven
+    // en wdcat; esto permite pintarlas sin descargar el catálogo).
+    fun playlistNames(context: Context): Map<String, String> {
+        val raw = prefs(context).getString("tg_playlist_names", "") ?: ""
+        if (raw.isEmpty()) return emptyMap()
+        return try {
+            val json = JSONObject(raw)
+            json.keys().asSequence().associateWith { json.optString(it) }
+        } catch (e: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun savePlaylistName(context: Context, id: String, name: String) {
+        val json = JSONObject(playlistNames(context))
+        json.put(id, name)
+        prefs(context).edit()
+            .putString("tg_playlist_names", json.toString()).apply()
+    }
+
+    fun removePlaylistName(context: Context, id: String) {
+        val json = JSONObject(playlistNames(context))
+        json.remove(id)
+        prefs(context).edit()
+            .putString("tg_playlist_names", json.toString()).apply()
+    }
+
     fun clientConfigured(context: Context): Boolean =
         apiId(context).isNotEmpty() && apiHash(context).isNotEmpty() &&
             phone(context).isNotEmpty()
@@ -245,7 +303,16 @@ data class TelegramEntry(
     // Artista y duración si constan en los metadatos del archivo:
     // viajan en la ficha wdcat para que otra app los muestre.
     val artist: String? = null,
-    val durationSec: Long? = null
+    val durationSec: Long? = null,
+    // 1.9.2.7: favorito, posición para continuar viendo, listas de
+    // reproducción a las que pertenece y grupo de portada (álbum,
+    // serie, libro…) del sincronizar en abierto. Claves extra del
+    // JSON y de la ficha wdcat; wdFotos las ignora.
+    val favorite: Boolean = false,
+    val positionSec: Long = 0,
+    val playlists: List<String> = emptyList(),
+    val groupId: String? = null,
+    val groupTitle: String? = null
 ) {
     val isMultipart: Boolean get() = parts.size > 1
 
@@ -325,6 +392,11 @@ data class TelegramEntry(
         put("partSizeMb", partSizeMb ?: JSONObject.NULL)
         put("artist", artist ?: JSONObject.NULL)
         put("durationSec", durationSec ?: JSONObject.NULL)
+        put("favorite", favorite)
+        put("positionSec", positionSec)
+        put("playlists", JSONArray(playlists))
+        put("groupId", groupId ?: JSONObject.NULL)
+        put("groupTitle", groupTitle ?: JSONObject.NULL)
     }
 
     companion object {
@@ -367,7 +439,15 @@ data class TelegramEntry(
                 partSizeMb = if (j.isNull("partSizeMb")) null
                     else j.optInt("partSizeMb").takeIf { it > 0 },
                 artist = stringOrNull("artist"),
-                durationSec = longOrNull("durationSec")
+                durationSec = longOrNull("durationSec"),
+                favorite = j.optBoolean("favorite"),
+                positionSec = j.optLong("positionSec"),
+                playlists = (j.optJSONArray("playlists")?.let { array ->
+                    (0 until array.length()).map { array.optString(it) }
+                        .filter { it.isNotEmpty() }
+                } ?: emptyList()),
+                groupId = stringOrNull("groupId"),
+                groupTitle = stringOrNull("groupTitle")
             )
         }
     }

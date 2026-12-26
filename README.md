@@ -418,5 +418,66 @@ Para que videotel u otra aplicación lo implemente igual:
   índice y en wdcat con sus portadas, con progreso y errores
   visibles. Si Telegram no está configurado, avisa y ofrece ir a
   Más → Ajustes de Telegram. El flujo desde Descargas se mantiene.
+- **Buscador solo arriba y barra inferior**: la parte superior de
+  la pestaña Telegram es solo el buscador a todo el ancho; «Subir»,
+  «Seleccionar», el selector de vista y «Sincronizar» van en la
+  barra inferior, y en multiselección también el contador, «A
+  lista», «Borrar seleccionados» y «Cancelar», sin tapar contenido.
+- **Pulsación larga completa**: Reproducir, **Descargar** (ya
+  existía como descarga completa: reconstruye el original uniendo
+  trozos y descifrando), Compartir, **Cambiar título** (visible en
+  galería y wdcat, sin tocar el archivo en Telegram),
+  **Descargar previsualización** (del mensaje preview o de la
+  miniatura de Telegram, sin bajar el archivo entero si se puede;
+  guarda portada pequeña+normal en índice y wdcat), ★ Favorito,
+  Añadir a lista, **Descargar grupo** si pertenece a un grupo,
+  Etiquetas y texto y Eliminar.
+- **Continuar viendo**: la posición de cada vídeo/audio se guarda
+  en el índice y en su ficha wdcat al pausar, cerrar y cada 30 s
+  si cambió (sin resubir el catálogo cada pocos segundos); al
+  abrir retoma ahí, la ficha muestra barra de progreso y al
+  terminar la posición se limpia.
+- **Listas de reproducción en wdcat**: crear, renombrar y borrar
+  listas, añadir/quitar fichas desde pulsación larga y
+  multiselección, ver una lista filtrada en su orden y
+  reproducirla en orden con siguiente automático. «★ Favoritos»
+  es la lista especial del favorito de cada ficha.
+- **Ordenar y filtrar**: por fecha, título, duración o tamaño,
+  ascendente o descendente, filtro de favoritos y estrella en la
+  ficha, todo persistente (favorito en wdcat).
+- **Completar portadas**: botón que trae de golpe las
+  previsualizaciones de todas las fichas sin imagen, con progreso
+  y resumen de éxitos/fallos, actualizando wdcat una vez al final.
+- **Copia wdcat en WebDAV**: si en Más → Ajustes de Telegram se
+  configura URL/usuario/contraseña WebDAV, cada actualización
+  guarda también el wdcat.bin cifrado allí, y hay botón para
+  restaurar desde esa copia si en Telegram no aparece wdcat. Sin
+  configurar, no molesta.
+- **Aviso de duplicados al subir**: antes de trocear, si ya hay
+  en el catálogo un archivo con el mismo nombre y tamaño, avisa y
+  deja subir igualmente o cancelar (vale para «Subir» y para
+  Descargas).
+- **Sincronizar en abierto**: botón «Sincronizar» que recorre el
+  destino y cataloga en wdcat los archivos **sin cifrar** que ya
+  estén y no estén catalogados (título del nombre o del texto,
+  tipo, tamaño, duración y portada de su miniatura), sin duplicar
+  por mensaje y sin tocar cifrados .bin, trozos ni wdcat.bin,
+  resubiendo el catálogo una vez con resumen. Con la opción
+  **«La primera imagen es la portada»**, una imagen agrupa todo lo
+  que viene a continuación hasta la siguiente imagen-portada:
+  película o capítulos de una serie, canciones de un disco,
+  PDFs/ebooks de un libro o cualquier documento; comparten esa
+  portada en Lista/Galería/Tarjeta y quedan agrupados en wdcat
+  sin perder su ficha individual. Desactivada, cada archivo entra
+  suelto con su propia imagen.
+- **Descargar grupo**: crea un directorio con el nombre del grupo
+  en Descargas y dentro deja la imagen de portada y todos los
+  archivos del grupo reconstruidos/descifrados, con progreso y
+  resumen. La descarga individual sigue como estaba.
+- Especificación wdcat ampliada (compatible, campos extra): la
+  ficha lleva además `favorite`, `positionSec`, `playlists` (ids),
+  `groupId` y `groupTitle`; el catálogo lleva
+  `playlists:[{id,name,entryIds}]` en orden de reproducción.
+  «Favoritos» es el campo `favorite`, sin lista propia.
 
 Autor: Ángel.

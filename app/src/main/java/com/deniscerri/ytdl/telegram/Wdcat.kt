@@ -27,7 +27,12 @@ import org.json.JSONObject
 // userText, parts (lista ordenada: messageId, fileId, fileUniqueId,
 // remoteName, size, remoteSize, format) y portadas embebidas en
 // base64: coverSmall (WebP ~320 px, galería) y coverNormal (WebP
-// ~720 px, detalle). Sin portada, ambos null.
+// ~720 px, detalle). Sin portada, ambos null. 1.9.2.7 añade a la
+// ficha: favorite, positionSec (continuar viendo), playlists
+// (ids de lista), groupId/groupTitle (grupo de portada del
+// sincronizar en abierto: álbum, serie, libro…) y al catálogo
+// playlists:[{id,name,entryIds}] («Favoritos» es la lista
+// especial del campo favorite, no necesita entrada propia).
 //
 // Autor: Ángel
 data class WdcatEntry(
@@ -51,7 +56,12 @@ data class WdcatEntry(
     val userText: String = "",
     val parts: List<TelegramPart> = emptyList(),
     val coverSmall: String? = null,
-    val coverNormal: String? = null
+    val coverNormal: String? = null,
+    val favorite: Boolean = false,
+    val positionSec: Long = 0,
+    val playlists: List<String> = emptyList(),
+    val groupId: String? = null,
+    val groupTitle: String? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -75,6 +85,11 @@ data class WdcatEntry(
         put("parts", JSONArray().apply { parts.forEach { put(it.toJson()) } })
         put("coverSmall", coverSmall ?: JSONObject.NULL)
         put("coverNormal", coverNormal ?: JSONObject.NULL)
+        put("favorite", favorite)
+        put("positionSec", positionSec)
+        put("playlists", JSONArray(playlists))
+        put("groupId", groupId ?: JSONObject.NULL)
+        put("groupTitle", groupTitle ?: JSONObject.NULL)
     }
 
     companion object {
@@ -110,16 +125,50 @@ data class WdcatEntry(
                     }
                 } ?: emptyList()),
                 coverSmall = stringOrNull("coverSmall"),
-                coverNormal = stringOrNull("coverNormal")
+                coverNormal = stringOrNull("coverNormal"),
+                favorite = j.optBoolean("favorite"),
+                positionSec = j.optLong("positionSec"),
+                playlists = (j.optJSONArray("playlists")?.let { array ->
+                    (0 until array.length()).map { array.optString(it) }
+                        .filter { it.isNotEmpty() }
+                } ?: emptyList()),
+                groupId = stringOrNull("groupId"),
+                groupTitle = stringOrNull("groupTitle")
             )
         }
+    }
+}
+
+// Lista de reproducción del catálogo: nombre visible y fichas en
+// orden. «Favoritos» no va aquí: es el campo favorite de la ficha.
+data class WdcatPlaylist(
+    val id: String,
+    val name: String,
+    val entryIds: List<String> = emptyList()
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("entryIds", JSONArray(entryIds))
+    }
+
+    companion object {
+        fun fromJson(j: JSONObject): WdcatPlaylist = WdcatPlaylist(
+            id = j.optString("id"),
+            name = j.optString("name"),
+            entryIds = (j.optJSONArray("entryIds")?.let { array ->
+                (0 until array.length()).map { array.optString(it) }
+                    .filter { it.isNotEmpty() }
+            } ?: emptyList())
+        )
     }
 }
 
 data class WdcatCatalog(
     val revision: Long = 0,
     val updatedAt: String = "",
-    val entries: List<WdcatEntry> = emptyList()
+    val entries: List<WdcatEntry> = emptyList(),
+    val playlists: List<WdcatPlaylist> = emptyList()
 ) {
     // Añade o sustituye la ficha por id, sin duplicar; la revisión
     // sube en cada cambio para resolver versiones repetidas.
@@ -143,17 +192,24 @@ data class WdcatCatalog(
         put("revision", revision)
         put("updatedAt", updatedAt)
         put("entries", JSONArray().apply { entries.forEach { put(it.toJson()) } })
+        put("playlists", JSONArray().apply {
+            playlists.forEach { put(it.toJson()) }
+        })
     }
 
     companion object {
         fun fromJson(j: JSONObject): WdcatCatalog {
             require(j.optString("format") == "wdcat") { "no es un wdcat" }
             val array = j.optJSONArray("entries") ?: JSONArray()
+            val lists = j.optJSONArray("playlists") ?: JSONArray()
             return WdcatCatalog(
                 revision = j.optLong("revision"),
                 updatedAt = j.optString("updatedAt"),
                 entries = (0 until array.length())
                     .map { WdcatEntry.fromJson(array.getJSONObject(it)) }
+                    .filter { it.id.isNotEmpty() },
+                playlists = (0 until lists.length())
+                    .map { WdcatPlaylist.fromJson(lists.getJSONObject(it)) }
                     .filter { it.id.isNotEmpty() }
             )
         }
@@ -245,7 +301,12 @@ object Wdcat {
             )
         },
         coverSmall = coverSmall,
-        coverNormal = coverNormal
+        coverNormal = coverNormal,
+        favorite = entry.favorite,
+        positionSec = entry.positionSec,
+        playlists = entry.playlists,
+        groupId = entry.groupId,
+        groupTitle = entry.groupTitle
     )
 
     // Entrada local desde una ficha wdcat: así una instalación nueva
@@ -280,6 +341,11 @@ object Wdcat {
         parts = ficha.parts,
         partSizeMb = ficha.chunkMb,
         artist = ficha.artist,
-        durationSec = ficha.durationSec
+        durationSec = ficha.durationSec,
+        favorite = ficha.favorite,
+        positionSec = ficha.positionSec,
+        playlists = ficha.playlists,
+        groupId = ficha.groupId,
+        groupTitle = ficha.groupTitle
     )
 }

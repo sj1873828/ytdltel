@@ -187,6 +187,26 @@ class WdcatTest {
     }
 
     @Test
+    fun fichaKeepsFavoritePositionPlaylistsAndGroup() {
+        val entry = com.deniscerri.ytdl.telegram.Wdcat.toTelegramEntry(
+            ficha("a", "Canción").copy(
+                favorite = true, positionSec = 42,
+                playlists = listOf("lista-1"),
+                groupId = "grupo:42:90", groupTitle = "Disco"
+            )
+        )
+        org.junit.Assert.assertTrue(entry.favorite)
+        org.junit.Assert.assertEquals(42L, entry.positionSec)
+        org.junit.Assert.assertEquals(listOf("lista-1"), entry.playlists)
+        org.junit.Assert.assertEquals("Disco", entry.groupTitle)
+        val back = com.deniscerri.ytdl.telegram.Wdcat
+            .entryFrom(entry, null, null)
+        org.junit.Assert.assertTrue(back.favorite)
+        org.junit.Assert.assertEquals(42L, back.positionSec)
+        org.junit.Assert.assertEquals("grupo:42:90", back.groupId)
+    }
+
+    @Test
     fun containerHeaderIsRecognised() {
         val header = byteArrayOf(
             'W'.code.toByte(), 'D'.code.toByte(), 'C'.code.toByte(),

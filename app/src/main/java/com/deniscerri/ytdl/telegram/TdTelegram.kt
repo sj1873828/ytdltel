@@ -29,7 +29,13 @@ data class TelegramHistoryMessage(
     val fileSize: Long,
     val mimeType: String,
     val isPhoto: Boolean,
-    val fileId: Int = 0
+    val fileId: Int = 0,
+    // 1.9.2.7 sincronizar en abierto: texto del mensaje, duración
+    // si es vídeo/audio y miniatura de Telegram si la hay.
+    val caption: String = "",
+    val durationSec: Long? = null,
+    val thumbFileId: Int = 0,
+    val artist: String? = null
 )
 
 // Archivo de Telegram localizado por chat+mensaje, listo para pedir
@@ -542,7 +548,72 @@ object TdTelegram {
         )
     }
 
-    // Historial de documentos/fotos del chat, reciente primero.
+    // Miniatura que Telegram ya tiene del mensaje (vídeo, audio,
+    // documento, foto): se descarga solo esa imagen pequeña, sin
+    // bajar el archivo entero. Null si el mensaje no tiene.
+    fun downloadMessageThumbnail(chatId: Long, messageId: Long): ByteArray? {
+        if (!isAuthorized) return null
+        val effectiveChat = if (chatId != 0L) chatId else savedMessages()
+        val message = try {
+            request(TdApi.GetMessage(effectiveChat, messageId)) as TdApi.Message
+        } catch (e: Exception) {
+            return null
+        }
+        val thumb = when (val content = message.content) {
+            is TdApi.MessageVideo -> content.video?.thumbnail?.file
+            is TdApi.MessageAnimation -> content.animation?.thumbnail?.file
+            is TdApi.MessageAudio -> content.audio?.albumCoverThumbnail?.file
+            is TdApi.MessageDocument -> content.document?.thumbnail?.file
+            is TdApi.MessagePhoto -> content.photo?.sizes?.firstOrNull()?.photo
+            else -> null
+        } ?: return null
+        return downloadFileBytes(thumb.id)
+    }
+
+    // Descarga completa de un archivo TDLib por su id (miniaturas y
+    // previews pequeñas), devuelve sus bytes.
+    fun downloadFileBytes(fileId: Int): ByteArray? {
+        if (!isAuthorized || fileId == 0) return null
+        fun ready(f: TdApi.File): ByteArray? {
+            val local = f.local ?: return null
+            if (!local.isDownloadingCompleted) return null
+            val path = local.path?.takeIf { it.isNotEmpty() } ?: return null
+            val file = java.io.File(path)
+            return if (file.isFile && file.length() > 0) {
+                file.readBytes()
+            } else {
+                null
+            }
+        }
+        var state = try {
+            fileState(fileId)
+        } catch (e: Exception) {
+            return null
+        }
+        ready(state)?.let { return it }
+        try {
+            state = request(
+                TdApi.DownloadFile(fileId, 32, 0, 0, false)
+            ) as TdApi.File
+        } catch (e: Exception) {
+            return null
+        }
+        val deadline = System.currentTimeMillis() + 120_000
+        while (System.currentTimeMillis() < deadline) {
+            ready(state)?.let { return it }
+            Thread.sleep(300)
+            state = try {
+                fileState(fileId)
+            } catch (e: Exception) {
+                return null
+            }
+        }
+        return null
+    }
+
+    // Historial del chat, reciente primero: documentos, fotos,
+    // vídeos, audios y animaciones (para wdcat y para sincronizar
+    // en abierto lo que ya esté en el canal sin cifrar).
     fun chatHistoryDocuments(
         chatId: Long, fromMessageId: Long = 0, limit: Int = 100
     ): List<TelegramHistoryMessage> {
@@ -551,24 +622,27 @@ object TdTelegram {
             TdApi.GetChatHistory(chatId, fromMessageId, 0, limit, false)
         ) as TdApi.Messages
         val out = mutableListOf<TelegramHistoryMessage>()
+        fun sizeOf(file: TdApi.File?): Long = file?.let {
+            if (it.size > 0) it.size else it.expectedSize
+        } ?: 0L
         for (message in result.messages ?: emptyArray()) {
             if (message.id == 0L) continue
+            val msgChat = if (message.chatId != 0L) message.chatId else chatId
             when (val content = message.content) {
                 is TdApi.MessageDocument -> {
                     val doc = content.document
-                    val file = doc?.document
                     out.add(
                         TelegramHistoryMessage(
-                            chatId = if (message.chatId != 0L) message.chatId else chatId,
+                            chatId = msgChat,
                             messageId = message.id,
                             date = message.date,
                             fileName = doc?.fileName ?: "",
-                            fileSize = file?.let {
-                                if (it.size > 0) it.size else it.expectedSize
-                            } ?: 0L,
+                            fileSize = sizeOf(doc?.document),
                             mimeType = doc?.mimeType ?: "",
                             isPhoto = false,
-                            fileId = file?.id ?: 0
+                            fileId = doc?.document?.id ?: 0,
+                            caption = content.caption?.text ?: "",
+                            thumbFileId = doc?.thumbnail?.file?.id ?: 0
                         )
                     )
                 }
@@ -576,16 +650,77 @@ object TdTelegram {
                     val file = fileFromContent(content)
                     out.add(
                         TelegramHistoryMessage(
-                            chatId = if (message.chatId != 0L) message.chatId else chatId,
+                            chatId = msgChat,
                             messageId = message.id,
                             date = message.date,
                             fileName = "",
-                            fileSize = file?.let {
-                                if (it.size > 0) it.size else it.expectedSize
-                            } ?: 0L,
+                            fileSize = sizeOf(file),
                             mimeType = "image/jpeg",
                             isPhoto = true,
-                            fileId = file?.id ?: 0
+                            fileId = file?.id ?: 0,
+                            caption = content.caption?.text ?: "",
+                            thumbFileId = content.photo?.sizes
+                                ?.firstOrNull()?.photo?.id ?: 0
+                        )
+                    )
+                }
+                is TdApi.MessageVideo -> {
+                    val video = content.video
+                    out.add(
+                        TelegramHistoryMessage(
+                            chatId = msgChat,
+                            messageId = message.id,
+                            date = message.date,
+                            fileName = video?.fileName ?: "",
+                            fileSize = sizeOf(video?.video),
+                            mimeType = video?.mimeType ?: "video/mp4",
+                            isPhoto = false,
+                            fileId = video?.video?.id ?: 0,
+                            caption = content.caption?.text ?: "",
+                            durationSec = video?.duration?.toLong()
+                                ?.takeIf { it > 0 },
+                            thumbFileId = video?.thumbnail?.file?.id ?: 0
+                        )
+                    )
+                }
+                is TdApi.MessageAudio -> {
+                    val audio = content.audio
+                    out.add(
+                        TelegramHistoryMessage(
+                            chatId = msgChat,
+                            messageId = message.id,
+                            date = message.date,
+                            fileName = audio?.fileName ?: "",
+                            fileSize = sizeOf(audio?.audio),
+                            mimeType = audio?.mimeType ?: "audio/mpeg",
+                            isPhoto = false,
+                            fileId = audio?.audio?.id ?: 0,
+                            caption = content.caption?.text ?: "",
+                            durationSec = audio?.duration?.toLong()
+                                ?.takeIf { it > 0 },
+                            thumbFileId = audio?.albumCoverThumbnail
+                                ?.file?.id ?: 0,
+                            artist = audio?.performer
+                                ?.takeIf { it.isNotBlank() }
+                        )
+                    )
+                }
+                is TdApi.MessageAnimation -> {
+                    val anim = content.animation
+                    out.add(
+                        TelegramHistoryMessage(
+                            chatId = msgChat,
+                            messageId = message.id,
+                            date = message.date,
+                            fileName = anim?.fileName ?: "",
+                            fileSize = sizeOf(anim?.animation),
+                            mimeType = anim?.mimeType ?: "video/mp4",
+                            isPhoto = false,
+                            fileId = anim?.animation?.id ?: 0,
+                            caption = content.caption?.text ?: "",
+                            durationSec = anim?.duration?.toLong()
+                                ?.takeIf { it > 0 },
+                            thumbFileId = anim?.thumbnail?.file?.id ?: 0
                         )
                     )
                 }
